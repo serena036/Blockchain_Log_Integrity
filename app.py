@@ -1,3 +1,67 @@
+raw_bytes = ing["raw_csv_bytes"]
+        srr = (raw_bytes - stored_bytes) / max(raw_bytes, 1) * 100
+        m5.metric("SRR", f"{srr:.2f}%", f"{raw_bytes:,} B → {stored_bytes} B")
+
+        # ---------- Objective 1: Detection Accuracy ----------
+        st.markdown("## Objective 1 — Detection Accuracy")
+        st.markdown("### Integrity Verification Accuracy")
+        acc_df = pd.DataFrame(conf).T[["TP", "TN", "FP", "FN", "Accuracy %", "Detection %"]]
+        st.dataframe(acc_df.style.format({"Accuracy %": "{:.2f}", "Detection %": "{:.2f}"}, na_rep="—"), use_container_width=True)
+        if acc_df["Accuracy %"].notna().any():
+            st.bar_chart(acc_df[["Accuracy %"]].dropna().astype(float), height=200)
+        st.caption("Accuracy = (TP+TN)/(TP+TN+FP+FN). Includes Step 3, Step 4 and suite runs.")
+
+        st.markdown("### Tampering Detection Rate by Modification Vector")
+        if vec_stats:
+            rows, chart = [], {}
+            for vec in VECTORS:
+                if not any((vec, n) in vec_stats for n, *_ in SYSTEMS): continue
+                row, crow = {"Vector": vec}, {}
+                for name, *_ in SYSTEMS:
+                    cs = vec_stats.get((vec, name))
+                    row[name] = f"{cs[0]}/{cs[1]} ({cs[0] / cs[1] * 100:.0f}%)" if cs else "—"
+                    crow[name] = cs[0] / cs[1] * 100 if cs else float("nan")
+                rows.append(row); chart[vec] = crow
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+            st.bar_chart(pd.DataFrame(chart).T, height=240)
+        else:
+            st.info("Click **Run Evaluation Suite** or run attacks in Step 3.")
+
+        # ---------- 4.12 Blockchain immutability / 4.13 Forensic evidence reliability ----------
+        st.markdown("## Objective 2 — Blockchain Immutability")
+        st.markdown("### Smart Contract Immutability Tests")
+        st.caption("Can anyone change, overwrite or forge what was anchored? Every attempt below is run live against the deployed LogRegistry contract.")
+
+        fc1, fc2, fc3 = st.columns(3)
+        loc_trials = fc1.slider("Localization trials", 3, 100, 10, key="t5_loc_trials")
+        if n_records > 1:
+            loc_edits = fc2.slider("Records edited per trial", 1, min(10, n_records), 1, key="t5_loc_edits")
+        else:
+            loc_edits = 1
+            fc2.caption("Dataset has 1 record: 1 edit per trial.")
+        proof_samples = fc3.slider("Proof samples", 5, 200, 30, key="t5_proof_samples")
+
+        if st.button("🧾 Run Immutability & Forensic Tests", type="primary", use_container_width=True, key="t5_run_forensic"):
+            with st.spinner("Attacking the contract and testing forensic proofs..."):
+                st.session_state["t5_forensic"] = {
+                    "sig": sig,
+                    "immutability": run_immutability_tests(w3, contract, s, owner, attacker_account, n_records),
+                    "localization": run_localization_test(ing, s, contract, loc_trials, loc_edits),
+                    "proofs": run_proof_reliability(ing, s, contract, proof_samples),
+                }
+        fx = st.session_state.get("t5_forensic")
+        fx = fx if fx and fx["sig"] == sig else None
+        imm_report = None
+        forensic_report = None
+
+        mut_fns = mutating_functions(contract)
+        risky = [f for f in mut_fns if f.lower().startswith(("update", "delete", "remove", "set", "clear", "reset", "edit"))]
+        st.markdown(f"**Contract write surface (read from the ABI):** state-changing functions = `{', '.join(mut_fns) or 'none'}`. "
+                    + ("⚠️ Update/delete-style functions found: " + ", ".join(risky) if risky
+                       else "No update or delete function exists, so anchored data cannot be edited or removed."))
+
+        if fx is None:
+            st.info("Click **Run Immutability & Forensic Tests** to attack the contract and test forensic evidence on your data.")
         else:
             imm_df = pd.DataFrame(fx["immutability"])
             passed, total = int(imm_df["Pass"].sum()), len(imm_df)
@@ -126,67 +190,3 @@
             hist.index.name = "Output bits changed"
             a2.line_chart(hist, height=200)
             st.caption(f"Right: share of trials (%) per number of flipped output bits (bin width = {width} bits, derived from your results). "
-                       f"A good hash gives a bell curve centred at {IDEAL_AVALANCHE_PCT:.0f}% of the digest.")
-
-            # C. Raw speed
-            st.markdown("**C. Raw hashing cost** (same record payloads for all hashes)")
-            sp_df = pd.DataFrame(sec["speed"]).T.rename(columns={"us_per_hash": "µs / hash", "mb_per_s": "MB/s"})
-            s1c, s2c = st.columns([1.3, 1])
-            s1c.dataframe(sp_df.style.format("{:.2f}"), use_container_width=True)
-            s2c.bar_chart(sp_df[["MB/s"]], height=200)
-
-            # D. Insider attack
-            st.markdown("**D. Insider attack** (attacker edits a record and recomputes every centralized hash, chain, root and stored anchor)")
-            ins = sec["insider"]
-            ins_counts = {nm: sum(1 for r in ins if r[nm]) for nm in systems}
-            ins_df = pd.DataFrame([{
-                "System": nm,
-                "Detected": f"{ins_counts[nm]}/{len(ins)}",
-                "Detection %": ins_counts[nm] / len(ins) * 100 if ins else 0.0,
-            } for nm in systems]).set_index("System")
-            d1, d2 = st.columns([1.3, 1])
-            d1.dataframe(ins_df.style.format({"Detection %": "{:.1f}"}), use_container_width=True)
-            d2.bar_chart(ins_df[["Detection %"]], height=200)
-            if ins:
-                missed = [nm for nm in systems if ins_counts[nm] < len(ins)]
-                caught_all = [nm for nm in systems if ins_counts[nm] == len(ins)]
-                if missed and caught_all:
-                    st.success(f"Missed some insider attacks: {', '.join(missed)}. Caught all: {', '.join(caught_all)}.")
-                elif not missed:
-                    st.info("Every system caught every insider attack in this run.")
-                else:
-                    st.warning("No system caught every insider attack in this run.")
-
-            # E. Edge cases
-            st.markdown("**E. Edge-case tampering** (honest anchors; subtle changes)")
-            edge_df = pd.DataFrame(sec["edge"])
-            edge_rows = []
-            if not edge_df.empty:
-                grp = edge_df.groupby("scenario", sort=False)[systems].agg(["sum", "count"])
-                for sc_name in grp.index:
-                    row = {"Scenario": sc_name}
-                    for nm in systems:
-                        row[nm] = f"{int(grp.loc[sc_name, (nm, 'sum')])}/{int(grp.loc[sc_name, (nm, 'count')])}"
-                    edge_rows.append(row)
-                st.dataframe(pd.DataFrame(edge_rows), use_container_width=True, hide_index=True)
-            else:
-                st.info("No edge-case results (pick at least one scenario, and use 2+ records for swap/truncate).")
-
-            sec_report = {
-                "properties_literature": lit_df.to_dict(orient="records"),
-                "avalanche": {r["Hash"]: {k: round(v, 3) for k, v in r.items() if k != "Hash"} for r in av_rows},
-                "speed": sec["speed"],
-                "insider_detected": {nm: f"{ins_counts[nm]}/{len(ins)}" for nm in systems},
-                "edge_cases": edge_rows,
-            }
-
-        # ---------- 4.13 ----------
-        st.markdown("## Objective 4 — Reliability of Digital Evidence for Forensic Investigations")
-        st.caption("Can an investigator trust the evidence? Checks whether tampering can be pinpointed, verified independently, and tied to a time and a submitter.")
-
-        loc_rows, pr_rows = [], []
-        if fx is not None:
-            st.markdown("**A. Tamper localization accuracy** (which exact records were changed, found using Merkle proofs against the on-chain root)")
-            loc_rows = [{"System": nm, "Trials": r["trials"], "Records edited / trial": r["k"],
-                         "Exact localization %": r["exact"] / r["trials"] * 100,
-                         "Missed tampered records": r["missed"], "False accusations": r["false_acc"]}
