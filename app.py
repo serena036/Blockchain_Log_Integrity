@@ -1584,14 +1584,17 @@ elif selected_step == STEP_LABELS[2]:
             k_audit_ms = (time.perf_counter() - t_k) * 1000
 
             # Audit System 3: Blockchain-2 (BLAKE3)
-            t_b = time.perf_counter()
+            # Measure actual Step 3 attack-audit timings (not a separate benchmark).
+            t_b_total = time.perf_counter()
             onchain_b_root, onchain_b_count, _, _ = contract.functions.getBatch(s["blake3"]["batch_id"]).call()
+            t_b_hash = time.perf_counter()
             cand_b_leaves = [hash_record(r, csv_cols, blake3_256) for r in records_copy]
             if attack_targets_blake3 and sample_source_type == "BLAKE3 Hash" and target_idx < len(cand_b_leaves):
                 cand_b_leaves[target_idx] = parse_forged_digest_bytes(user_payload, blake3_256)
             cand_b_root = build_merkle_tree(cand_b_leaves, blake3_256)[-1][0]
+            b_hash_ms = (time.perf_counter() - t_b_hash) * 1000
             b_tampered = (cand_b_root != bytes(onchain_b_root)) or (len(records_copy) != onchain_b_count)
-            b_audit_ms = (time.perf_counter() - t_b) * 1000
+            b_audit_ms = (time.perf_counter() - t_b_total) * 1000
 
             audit_record = {
                 "is_attack": is_attack,
@@ -1642,7 +1645,8 @@ elif selected_step == STEP_LABELS[2]:
                     "blockchain2_blake3_status": "TAMPERED" if b_tampered else "AUTHENTIC",
                     "sha256_latency_ms": round(res_sha["t_ms"], 2),
                     "keccak256_latency_ms": round(k_audit_ms, 2),
-                    "blake3_latency_ms": round(b_audit_ms, 2),
+                    "blake3_hash_ms": round(b_hash_ms, 4),
+                    "blake3_latency_ms": round(b_audit_ms, 4),
                     "original_payload": original_val,
                     "tampered_payload": user_payload
                 })
@@ -2010,7 +2014,17 @@ elif selected_step == STEP_LABELS[4]:
             if source_counts[system_name]["Step 3 Attack"] == 0:
                 conf[system_name]["Accuracy %"] = None
                 conf[system_name]["Detection %"] = None
-        last = bench_rows[-1] if bench_rows else None
+        # Timing metrics come from real manual Step 3 attack audits.
+        # Hash Time measures BLAKE3 hashing + Merkle-root construction over the
+        # full current batch; Verification Time measures the complete audit path
+        # (on-chain root query + hashing + root comparison).
+        attack_timing_rows = [h for h in history if h.get("data_mode") in ("Plaintext", "BLAKE3 Hash")
+                              and h.get("blake3_hash_ms") is not None
+                              and h.get("blake3_latency_ms") is not None]
+        attack_hash_times = [float(h["blake3_hash_ms"]) for h in attack_timing_rows]
+        attack_verify_times = [float(h["blake3_latency_ms"]) for h in attack_timing_rows]
+        avg_attack_hash_ms = sum(attack_hash_times) / len(attack_hash_times) if attack_hash_times else None
+        avg_attack_verify_ms = sum(attack_verify_times) / len(attack_verify_times) if attack_verify_times else None
 
         # ---------- Headline metrics ----------
         m1, m2, m3, m4, m5 = st.columns(5)
@@ -2024,8 +2038,10 @@ elif selected_step == STEP_LABELS[4]:
             "BLAKE3 Detection Rate",
             f"{b['Detection %']:.1f}%" if b["Detection %"] is not None else "Pending Test"
         )
-        m3.metric("Hash Time (full N)", f"{last['b_hash_ms']:.2f} ms" if last else "—")
-        m4.metric("Verification Time", f"{last['b_verify_ms']:.2f} ms" if last else "—")
+        m3.metric("Hash Time (full N)", f"{avg_attack_hash_ms:.2f} ms" if avg_attack_hash_ms is not None else "—",
+                  "Average of manual Step 3 attacks" if avg_attack_hash_ms is not None else "Run a Step 3 attack")
+        m4.metric("Verification Time", f"{avg_attack_verify_ms:.2f} ms" if avg_attack_verify_ms is not None else "—",
+                  "Average of manual Step 3 audits" if avg_attack_verify_ms is not None else "Run a Step 3 attack")
         stored_bytes = sum(STORED_RECORD_FIELDS.values())
         raw_bytes = ing["raw_csv_bytes"]
         srr = (raw_bytes - stored_bytes) / max(raw_bytes, 1) * 100
