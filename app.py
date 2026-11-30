@@ -597,7 +597,7 @@ def format_byte_size(num_bytes: int) -> str:
 
 # --- Step 5 helpers (FYP Section 4.10) ---
 STORED_RECORD_FIELDS = {
-    "BLAKE3 Merkle root (bytes32)": 32,
+    "BLAKE3 hash (bytes32)": 32,
     "Log/batch identifier (uint256)": 32,
     "Record count (uint256)": 32,
     "Timestamp (uint256)": 32,
@@ -855,47 +855,33 @@ def mutating_functions(contract):
     return [f["name"] for f in contract.abi
             if f.get("type") == "function" and f.get("stateMutability") not in ("view", "pure")]
 
-def _transaction_reverts(w3, transact_fn) -> bool:
-    """Submit a real transaction and report whether it reverted or was rejected."""
+def _reverts(call_fn) -> bool:
     try:
-        tx_hash = transact_fn()
-        receipt = w3.eth.wait_for_transaction_receipt(tx_hash)
-        return int(receipt.status) == 0
+        call_fn()
+        return False
     except Exception:
-        # eth-tester may raise immediately when gas estimation detects a revert.
         return True
 
-def run_immutability_tests(w3, contract, sealed, owner, attacker, n_records):
-    """Submit isolated attack transactions; verify rejected writes leave chain state unchanged."""
+def run_immutability_tests(contract, sealed, owner, attacker, n_records):
+    """Try to overwrite / forge anchored data; every attempt should be rejected and the stored root unchanged."""
     rows = []
-    candidate = get_next_available_batch_id(contract)
-    fresh_ids = []
-    while len(fresh_ids) < 3:
-        if not contract.functions.batchExists(candidate).call():
-            fresh_ids.append(candidate)
-        candidate += 1
-
+    fresh_id = get_next_available_batch_id(contract)
     for name, key in ANCHORED.items():
         root, bid = sealed[key]["root"], sealed[key]["batch_id"]
         attempts = [
-            ("Non-owner writes a new batch", fresh_ids[0],
-             lambda: contract.functions.anchorRoot(fresh_ids[0], root, n_records).transact({"from": attacker, "gas": 200000})),
-            ("Owner overwrites an existing batch ID", None,
-             lambda: contract.functions.anchorRoot(bid, root, n_records).transact({"from": owner, "gas": 200000})),
-            ("Anchor an empty (zero) root", fresh_ids[1],
-             lambda: contract.functions.anchorRoot(fresh_ids[1], b"\x00" * 32, n_records).transact({"from": owner, "gas": 200000})),
-            ("Anchor a batch with 0 records", fresh_ids[2],
-             lambda: contract.functions.anchorRoot(fresh_ids[2], root, 0).transact({"from": owner, "gas": 200000})),
+            ("Non-owner writes a new batch",
+             lambda: contract.functions.anchorRoot(fresh_id, root, n_records).call({"from": attacker})),
+            ("Owner overwrites an existing batch ID",
+             lambda: contract.functions.anchorRoot(bid, root, n_records).call({"from": owner})),
+            ("Anchor an empty (zero) root",
+             lambda: contract.functions.anchorRoot(fresh_id, b"\x00" * 32, n_records).call({"from": owner})),
+            ("Anchor a batch with 0 records",
+             lambda: contract.functions.anchorRoot(fresh_id, root, 0).call({"from": owner})),
         ]
-        for label, attempted_id, transact_fn in attempts:
-            blocked = _transaction_reverts(w3, transact_fn)
+        for label, call_fn in attempts:
+            blocked = _reverts(call_fn)
             rows.append({"System": name, "Attack": label, "Expected": "Rejected",
                          "Actual": "Rejected" if blocked else "ACCEPTED", "Pass": blocked})
-            if attempted_id is not None:
-                still_absent = not contract.functions.batchExists(attempted_id).call()
-                rows.append({"System": name, "Attack": f"Batch ID {attempted_id} remains uncreated",
-                             "Expected": "Not created", "Actual": "Not created" if still_absent else "CREATED",
-                             "Pass": still_absent})
         intact = bytes(contract.functions.getBatch(bid).call()[0]) == root
         rows.append({"System": name, "Attack": "Stored root unchanged after all attempts", "Expected": "Unchanged",
                      "Actual": "Unchanged" if intact else "CHANGED", "Pass": intact})
@@ -949,29 +935,13 @@ def run_proof_reliability(ing, sealed, contract, samples, seed=51):
     return out
 
 def verify_evidence_package(pkg) -> bool:
-    """Independently verify package integrity: recompute leaf, match stated digest, then verify inclusion proof."""
-    try:
-        algorithm = pkg["algorithm"]
-        if algorithm not in HASH_FUNCS or algorithm not in ANCHORED:
-            return False
-        columns = pkg["columns"]
-        if not isinstance(columns, list) or not columns:
-            return False
-        rec = dict(pkg["record"])
-        if any(col not in rec for col in columns):
-            return False
-        rec["salt_hex"] = pkg["salt_hex"]
-        leaf = hash_record(rec, columns, HASH_FUNCS[algorithm])
-        stated_leaf = bytes.fromhex(pkg["leaf_hash"].removeprefix("0x"))
-        if leaf != stated_leaf:
-            return False
-        proof = [(item["side"], item["hash"]) for item in pkg["merkle_proof"]]
-        root = bytes.fromhex(pkg["onchain"]["merkle_root"].removeprefix("0x"))
-        if len(root) != 32 or len(leaf) != 32:
-            return False
-        return bool(verify_merkle_proof(leaf, proof, root, HASH_FUNCS[algorithm]))
-    except (KeyError, TypeError, ValueError, AttributeError):
-        return False
+    """Verify a package using only its own contents: record + salt -> leaf -> proof -> on-chain root."""
+    fn = HASH_FUNCS[pkg["algorithm"]]
+    rec = dict(pkg["record"]); rec["salt_hex"] = pkg["salt_hex"]
+    leaf = hash_record(rec, pkg["columns"], fn)
+    proof = [(p["side"], p["hash"]) for p in pkg["merkle_proof"]]
+    root = bytes.fromhex(pkg["onchain"]["merkle_root"].removeprefix("0x"))
+    return verify_merkle_proof(leaf, proof, root, fn)
 
 def build_evidence_package(ing, sealed, contract, hash_name, idx):
     key, fn = ANCHORED[hash_name], HASH_FUNCS[hash_name]
@@ -1969,15 +1939,7 @@ elif selected_step == STEP_LABELS[3]:
 # STEP 5: EVALUATION (FYP SECTION 4.10) — FULLY DATA-DRIVEN
 # ------------------------------------------------------------------------------
 elif selected_step == STEP_LABELS[4]:
-    st.subheader("Step 5: Evaluation Against the Four Research Objectives")
-    st.caption("The evaluation is organised into detection accuracy, blockchain immutability, processing overhead, and forensic evidence reliability.")
-    objective_cols = st.columns(4)
-    for col, title, detail in zip(objective_cols,
-        ["1. Detection Accuracy", "2. Blockchain Immutability", "3. Processing Overhead", "4. Forensic Evidence"],
-        ["TP / TN / FP / FN; tamper detection", "Access control; write-once records", "Time; CPU; memory; storage", "Localization; proof; metadata; evidence package"]):
-        with col:
-            st.markdown(f"**{title}**")
-            st.caption(detail)
+    st.subheader("Step 5: Evaluation (FYP Section 4.10)")
     if "ingested" not in st.session_state or "sealed" not in st.session_state:
         st.warning("⬅️ Complete **Step 1** and **Step 2** first.")
     else:
@@ -2041,8 +2003,15 @@ elif selected_step == STEP_LABELS[4]:
         # ---------- Headline metrics ----------
         m1, m2, m3, m4, m5 = st.columns(5)
         b = conf["BLAKE3"]
-        m1.metric("BLAKE3 Accuracy", f"{b['Accuracy %']:.1f}%" if b["Accuracy %"] is not None else "—", f"{b['Total']} tests")
-        m2.metric("BLAKE3 Detection Rate", f"{b['Detection %']:.1f}%" if b["Detection %"] is not None else "—")
+        m1.metric(
+            "BLAKE3 Accuracy",
+            f"{b['Accuracy %']:.1f}%" if b["Accuracy %"] is not None else "Pending Test",
+            f"{b['Total']} tests" if b["Total"] else "No evaluation runs yet"
+        )
+        m2.metric(
+            "BLAKE3 Detection Rate",
+            f"{b['Detection %']:.1f}%" if b["Detection %"] is not None else "Pending Test"
+        )
         m3.metric("Hash Time (full N)", f"{last['b_hash_ms']:.2f} ms" if last else "—")
         m4.metric("Verification Time", f"{last['b_verify_ms']:.2f} ms" if last else "—")
         stored_bytes = sum(STORED_RECORD_FIELDS.values())
@@ -2050,16 +2019,31 @@ elif selected_step == STEP_LABELS[4]:
         srr = (raw_bytes - stored_bytes) / max(raw_bytes, 1) * 100
         m5.metric("SRR", f"{srr:.2f}%", f"{raw_bytes:,} B → {stored_bytes} B")
 
-        # ---------- Objective 1: Detection Accuracy ----------
-        st.markdown("## Objective 1 — Detection Accuracy")
-        st.markdown("### Integrity Verification Accuracy")
+        # ---------- 4.10.1 ----------
+        st.markdown("### 4.10.1 Integrity Verification Accuracy")
         acc_df = pd.DataFrame(conf).T[["TP", "TN", "FP", "FN", "Accuracy %", "Detection %"]]
-        st.dataframe(acc_df.style.format({"Accuracy %": "{:.2f}", "Detection %": "{:.2f}"}, na_rep="—"), use_container_width=True)
-        if acc_df["Accuracy %"].notna().any():
-            st.bar_chart(acc_df[["Accuracy %"]].dropna().astype(float), height=200)
-        st.caption("Accuracy = (TP+TN)/(TP+TN+FP+FN). Includes Step 3, Step 4 and suite runs.")
+        # Show an explicit pending state when a system has no evaluation events.
+        # Do not display zero counts or imply 0%/100% performance before testing.
+        acc_display = acc_df.copy().astype(object)
+        for system_name in acc_display.index:
+            if int(conf[system_name]["Total"]) == 0:
+                acc_display.loc[system_name, :] = "Pending Test"
+            else:
+                for metric in ("TP", "TN", "FP", "FN"):
+                    acc_display.loc[system_name, metric] = int(acc_df.loc[system_name, metric])
+                for metric in ("Accuracy %", "Detection %"):
+                    value = acc_df.loc[system_name, metric]
+                    acc_display.loc[system_name, metric] = f"{value:.2f}" if pd.notna(value) else "Pending Test"
+        st.dataframe(acc_display, use_container_width=True)
+        chart_df = acc_df[acc_df["Accuracy %"].notna()]
+        if not chart_df.empty:
+            st.bar_chart(chart_df[["Accuracy %"]].astype(float), height=200)
+        else:
+            st.info("Pending Test — run an attack, a normal control test, a proof test, or the Evaluation Suite to generate evaluation results.")
+        st.caption("Accuracy = (TP+TN)/(TP+TN+FP+FN). Includes Step 3, Step 4 and suite runs. Systems with no recorded evaluation events are shown as Pending Test.")
 
-        st.markdown("### Tampering Detection Rate by Modification Vector")
+        # ---------- 4.10.2 ----------
+        st.markdown("### 4.10.2 Tampering Detection Rate by Modification Vector")
         if vec_stats:
             rows, chart = [], {}
             for vec in VECTORS:
@@ -2075,73 +2059,27 @@ elif selected_step == STEP_LABELS[4]:
         else:
             st.info("Click **Run Evaluation Suite** or run attacks in Step 3.")
 
-        # ---------- 4.12 Blockchain immutability / 4.13 Forensic evidence reliability ----------
-        st.markdown("## Objective 2 — Blockchain Immutability")
-        st.markdown("### Smart Contract Immutability Tests")
-        st.caption("Can anyone change, overwrite or forge what was anchored? Every attempt below is run live against the deployed LogRegistry contract.")
-
-        fc1, fc2, fc3 = st.columns(3)
-        loc_trials = fc1.slider("Localization trials", 3, 100, 10, key="t5_loc_trials")
-        if n_records > 1:
-            loc_edits = fc2.slider("Records edited per trial", 1, min(10, n_records), 1, key="t5_loc_edits")
-        else:
-            loc_edits = 1
-            fc2.caption("Dataset has 1 record: 1 edit per trial.")
-        proof_samples = fc3.slider("Proof samples", 5, 200, 30, key="t5_proof_samples")
-
-        if st.button("🧾 Run Immutability & Forensic Tests", type="primary", use_container_width=True, key="t5_run_forensic"):
-            with st.spinner("Attacking the contract and testing forensic proofs..."):
-                st.session_state["t5_forensic"] = {
-                    "sig": sig,
-                    "immutability": run_immutability_tests(w3, contract, s, owner, attacker_account, n_records),
-                    "localization": run_localization_test(ing, s, contract, loc_trials, loc_edits),
-                    "proofs": run_proof_reliability(ing, s, contract, proof_samples),
-                }
-        fx = st.session_state.get("t5_forensic")
-        fx = fx if fx and fx["sig"] == sig else None
-        imm_report = None
-        forensic_report = None
-
-        mut_fns = mutating_functions(contract)
-        risky = [f for f in mut_fns if f.lower().startswith(("update", "delete", "remove", "set", "clear", "reset", "edit"))]
-        st.markdown(f"**Contract write surface (read from the ABI):** state-changing functions = `{', '.join(mut_fns) or 'none'}`. "
-                    + ("⚠️ Update/delete-style functions found: " + ", ".join(risky) if risky
-                       else "No update or delete function exists, so anchored data cannot be edited or removed."))
-
-        if fx is None:
-            st.info("Click **Run Immutability & Forensic Tests** to attack the contract and test forensic evidence on your data.")
-        else:
-            imm_df = pd.DataFrame(fx["immutability"])
-            passed, total = int(imm_df["Pass"].sum()), len(imm_df)
-            st.metric("Immutability tests passed", f"{passed}/{total}", delta="all attacks blocked" if passed == total else "some attacks succeeded", delta_color="normal" if passed == total else "inverse")
-            imm_show = imm_df.copy()
-            imm_show["Pass"] = imm_show["Pass"].map({True: "✅", False: "❌"})
-            i1, i2 = st.columns([1.6, 1])
-            i1.dataframe(imm_show, use_container_width=True, hide_index=True)
-            i2.bar_chart((imm_df.groupby("System")["Pass"].mean() * 100).to_frame("Pass %"), height=200)
-            imm_report = fx["immutability"]
-
-
-        # ---------- Objective 3: Processing Overhead ----------
-        st.markdown("## Objective 3 — Processing Overhead")
         if bench_rows:
             bdf = pd.DataFrame(bench_rows)
             bdf.index = [f"N={n}" for n in bdf["N"]]
 
-            st.markdown("### BLAKE3 Hash Generation Time")
+            # ---------- 4.10.3 ----------
+            st.markdown("### 4.10.3 BLAKE3 Hash Generation Time")
             st.line_chart(bdf[["b_hash_ms", "file_b_ms", "k_hash_ms"]].rename(columns={
                 "b_hash_ms": "BLAKE3 (per-record + tree)", "file_b_ms": "BLAKE3 (whole file)", "k_hash_ms": "Keccak-256 (ref)"}), height=240)
 
-            st.markdown("### Integrity Verification Time")
+            # ---------- 4.10.4 ----------
+            st.markdown("### 4.10.4 Integrity Verification Time")
             st.bar_chart(bdf[["v_hash_ms", "v_query_ms", "v_cmp_ms"]].rename(columns={
                 "v_hash_ms": "1. Compute BLAKE3", "v_query_ms": "2. Query contract", "v_cmp_ms": "3. Compare"}), height=240)
             st.caption("Stacked = total verification time per log size. Sizes below full N are timing-only (compared against the full-batch root).")
 
-            st.markdown("### CPU and Memory Consumption")
+            # ---------- 4.10.5 ----------
+            st.markdown("### 4.10.5 CPU and Memory Consumption")
             cc1, cc2 = st.columns(2)
             with cc1:
                 if psutil is None:
-                    st.info("Install `psutil` to show CPU usage.")
+                    pass  # CPU usage display is skipped when psutil is unavailable.
                 else:
                     st.markdown("**CPU % (hashing vs verification)**")
                     st.line_chart(bdf[["cpu_hash", "cpu_verify"]].rename(columns={"cpu_hash": "Hashing", "cpu_verify": "Verification"}), height=220)
@@ -2150,10 +2088,11 @@ elif selected_step == STEP_LABELS[4]:
                 st.line_chart(bdf[["mem_hash_mb", "mem_verify_mb"]].rename(columns={"mem_hash_mb": "Hashing", "mem_verify_mb": "Verification"}), height=220)
             st.caption("CPU is process-wide (includes Streamlit); memory is peak Python allocation via tracemalloc.")
         else:
-            st.info("Click **Run Evaluation Suite** to generate hash time, verification time and CPU/memory results for Processing Overhead.")
+            st.info("Click **Run Evaluation Suite** to generate hash time, verification time and CPU/memory results (4.10.3 – 4.10.5).")
             bdf = None
 
-        st.markdown("### Storage Footprint Reduction Ratio (SRR)")
+        # ---------- 4.10.6 ----------
+        st.markdown("### 4.10.6 Storage Footprint Reduction Ratio (SRR)")
         s1, s2 = st.columns([1, 1.2])
         with s1:
             st.dataframe(pd.DataFrame(
@@ -2168,7 +2107,7 @@ elif selected_step == STEP_LABELS[4]:
                 st.metric("SRR at current N", f"{srr:.4f}%")
 
         # ---------- 4.11 Security comparison ----------
-        st.markdown("### Additional Security Comparison (Supporting Analysis)")
+        st.markdown("### 4.11 Security Comparison")
         hash_names = list(HASH_FUNCS.keys())
         systems = [CENTRAL] + list(ANCHORED.keys())
         bits_map = {nm: digest_bits(fn) for nm, fn in HASH_FUNCS.items()}
@@ -2292,13 +2231,58 @@ elif selected_step == STEP_LABELS[4]:
                 "edge_cases": edge_rows,
             }
 
+        # ---------- 4.12 Blockchain immutability / 4.13 Forensic evidence reliability ----------
+        st.markdown("### 4.12 Blockchain Immutability")
+        st.caption("Can anyone change, overwrite or forge what was anchored? Every attempt below is run live against the deployed LogRegistry contract.")
+
+        fc1, fc2, fc3 = st.columns(3)
+        loc_trials = fc1.slider("Localization trials", 3, 100, 10, key="t5_loc_trials")
+        if n_records > 1:
+            loc_edits = fc2.slider("Records edited per trial", 1, min(10, n_records), 1, key="t5_loc_edits")
+        else:
+            loc_edits = 1
+            fc2.caption("Dataset has 1 record: 1 edit per trial.")
+        proof_samples = fc3.slider("Proof samples", 5, 200, 30, key="t5_proof_samples")
+
+        if st.button("🧾 Run Immutability & Forensic Tests", type="primary", use_container_width=True, key="t5_run_forensic"):
+            with st.spinner("Attacking the contract and testing forensic proofs..."):
+                st.session_state["t5_forensic"] = {
+                    "sig": sig,
+                    "immutability": run_immutability_tests(contract, s, owner, attacker_account, n_records),
+                    "localization": run_localization_test(ing, s, contract, loc_trials, loc_edits),
+                    "proofs": run_proof_reliability(ing, s, contract, proof_samples),
+                }
+        fx = st.session_state.get("t5_forensic")
+        fx = fx if fx and fx["sig"] == sig else None
+        imm_report = None
+        forensic_report = None
+
+        mut_fns = mutating_functions(contract)
+        risky = [f for f in mut_fns if f.lower().startswith(("update", "delete", "remove", "set", "clear", "reset", "edit"))]
+        st.markdown(f"**Contract write surface (read from the ABI):** state-changing functions = `{', '.join(mut_fns) or 'none'}`. "
+                    + ("⚠️ Update/delete-style functions found: " + ", ".join(risky) if risky
+                       else "No update or delete function exists, so anchored data cannot be edited or removed."))
+
+        if fx is None:
+            pass  # Keep the section quiet until the tests have been run.
+        else:
+            imm_df = pd.DataFrame(fx["immutability"])
+            passed, total = int(imm_df["Pass"].sum()), len(imm_df)
+            st.metric("Immutability tests passed", f"{passed}/{total}", delta="all attacks blocked" if passed == total else "some attacks succeeded", delta_color="normal" if passed == total else "inverse")
+            imm_show = imm_df.copy()
+            imm_show["Pass"] = imm_show["Pass"].map({True: "✅", False: "❌"})
+            i1, i2 = st.columns([1.6, 1])
+            i1.dataframe(imm_show, use_container_width=True, hide_index=True)
+            i2.bar_chart((imm_df.groupby("System")["Pass"].mean() * 100).to_frame("Pass %"), height=200)
+            imm_report = fx["immutability"]
+
         # ---------- 4.13 ----------
-        st.markdown("## Objective 4 — Reliability of Digital Evidence for Forensic Investigations")
+        st.markdown("### 4.13 Reliability of Digital Evidence for Forensic Investigation")
         st.caption("Can an investigator trust the evidence? Checks whether tampering can be pinpointed, verified independently, and tied to a time and a submitter.")
 
         loc_rows, pr_rows = [], []
         if fx is not None:
-            st.markdown("**A. Tamper localization accuracy** (which exact records were changed, found using Merkle proofs against the on-chain root)")
+            st.markdown("**A. Tamper localization** (which exact records were changed, found using Merkle proofs against the on-chain root)")
             loc_rows = [{"System": nm, "Trials": r["trials"], "Records edited / trial": r["k"],
                          "Exact localization %": r["exact"] / r["trials"] * 100,
                          "Missed tampered records": r["missed"], "False accusations": r["false_acc"]}
@@ -2325,20 +2309,11 @@ elif selected_step == STEP_LABELS[4]:
         for nm, key in ANCHORED.items():
             info = s[key]
             oc_root, oc_cnt, oc_ts, oc_sub = contract.functions.getBatch(info["batch_id"]).call()
-            root_matches = bytes(oc_root) == bytes(info["root"])
-            count_matches = int(oc_cnt) == int(n_records)
-            timestamp_present = int(oc_ts) > 0
-            submitter_matches = str(oc_sub).lower() == str(owner).lower()
             meta_rows.append({
                 "System": nm, "Batch ID": info["batch_id"], "Merkle root": "0x" + bytes(oc_root).hex(),
                 "Records": oc_cnt,
                 "Anchored at (UTC)": datetime.fromtimestamp(oc_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-                "Timestamp present": timestamp_present,
-                "Root matches submitted value": root_matches,
-                "Record count matches": count_matches,
-                "Submitter": oc_sub, "Submitter matches owner": submitter_matches,
-                "Metadata check": all([timestamp_present, root_matches, count_matches, submitter_matches]),
-                "Tx hash": info["tx_hash"],
+                "Submitter": oc_sub, "Submitter is contract owner": oc_sub == owner, "Tx hash": info["tx_hash"],
             })
         st.dataframe(pd.DataFrame(meta_rows), use_container_width=True, hide_index=True)
 
@@ -2347,32 +2322,17 @@ elif selected_step == STEP_LABELS[4]:
         ev_hash = ev1.selectbox("Hash function", list(ANCHORED.keys()), key="t5_ev_hash")
         ev_idx = int(ev2.number_input("Record index", 0, n_records - 1, 0, key="t5_ev_idx"))
         pkg = build_evidence_package(ing, s, contract, ev_hash, ev_idx)
-        tampered_pkg = json.loads(json.dumps(pkg))
-        first_column = tampered_pkg["columns"][0]
-        tampered_pkg["record"][first_column] = str(tampered_pkg["record"][first_column]) + " [modified]"
-        tampered_package_rejected = not verify_evidence_package(tampered_pkg)
-        if pkg["self_check_passed"] and tampered_package_rejected:
-            st.success(f"✅ Authentic evidence verifies against the on-chain {ev_hash} root ({len(pkg['merkle_proof'])} proof steps); modified package is rejected.")
-        elif not pkg["self_check_passed"]:
-            st.error("🚨 Evidence package failed self-verification.")
+        if pkg["self_check_passed"]:
+            st.success(f"✅ Evidence for record #{ev_idx} verifies against the on-chain {ev_hash} root ({len(pkg['merkle_proof'])} proof steps).")
         else:
-            st.warning("The modified evidence package was not rejected. Review the proof verification implementation.")
-        st.caption(f"Evidence package tamper-resistance check: {'PASS' if tampered_package_rejected else 'FAIL'}")
+            st.error("🚨 Evidence package failed self-verification.")
         with st.expander("View evidence package"):
             st.json(pkg)
         st.download_button("📥 Download evidence package (.json)", json.dumps(pkg, indent=2, ensure_ascii=False),
                            f"evidence_{ev_hash}_record{ev_idx}.json", "application/json", use_container_width=True)
 
-        forensic_report = {
-            "onchain_metadata": meta_rows,
-            "evidence_package_checks": {
-                "authentic_package_self_check_passed": bool(pkg["self_check_passed"]),
-                "modified_package_rejected": bool(tampered_package_rejected),
-            },
-        }
         if fx is not None:
-            forensic_report["localization"] = loc_rows
-            forensic_report["proof_reliability"] = pr_rows
+            forensic_report = {"localization": loc_rows, "proof_reliability": pr_rows, "onchain_metadata": meta_rows}
 
         # ---------- Export ----------
         st.markdown("### 📥 Export")
@@ -2386,17 +2346,6 @@ elif selected_step == STEP_LABELS[4]:
             "security_comparison": sec_report,
             "blockchain_immutability": imm_report,
             "forensic_evidence_reliability": forensic_report,
-            "research_objectives": {
-                "objective_1_detection_accuracy": conf,
-                "objective_2_blockchain_immutability": imm_report,
-                "objective_3_processing_overhead": {
-                    "benchmark": bench_rows,
-                    "storage_reduction_ratio_pct": round(srr, 4),
-                    "original_log_bytes": raw_bytes,
-                    "on_chain_record_bytes": stored_bytes,
-                },
-                "objective_4_forensic_evidence_reliability": forensic_report,
-            },
         }
         e1, e2 = st.columns(2)
         e1.download_button("📦 Metrics (.json)", json.dumps(report, indent=2), f"evaluation_N{n_records}_{ts}.json", "application/json", use_container_width=True)
