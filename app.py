@@ -1569,6 +1569,13 @@ elif selected_step == STEP_LABELS[2]:
 
             high_similarity_alert = is_attack and (sim_pct >= 90.0)
 
+            # Measure full-batch hash generation separately for a fair comparison.
+            # SHA-256 uses its chained-entry + Merkle construction; Keccak-256 and
+            # BLAKE3 use the same salted-record Merkle-tree pipeline.
+            t_sha_hash = time.perf_counter()
+            sha_candidate_state(records_copy, csv_cols)
+            sha_hash_ms = (time.perf_counter() - t_sha_hash) * 1000
+
             # Audit System 1: Centralized Baseline (SHA-256)
             res_sha = verify_central(sim_conn, sim_anchor, csv_cols, sql_cols, mode="anchored")
             sim_conn.close()
@@ -1576,10 +1583,12 @@ elif selected_step == STEP_LABELS[2]:
             # Audit System 2: Blockchain-1 (Keccak-256)
             t_k = time.perf_counter()
             onchain_k_root, onchain_k_count, _, _ = contract.functions.getBatch(s["keccak"]["batch_id"]).call()
+            t_k_hash = time.perf_counter()
             cand_k_leaves = [hash_record(r, csv_cols, keccak256) for r in records_copy]
             if attack_targets_keccak and sample_source_type == "Keccak-256 Hash" and target_idx < len(cand_k_leaves):
                 cand_k_leaves[target_idx] = parse_forged_digest_bytes(user_payload, keccak256)
             cand_k_root = build_merkle_tree(cand_k_leaves, keccak256)[-1][0]
+            k_hash_ms = (time.perf_counter() - t_k_hash) * 1000
             k_tampered = (cand_k_root != bytes(onchain_k_root)) or (len(records_copy) != onchain_k_count)
             k_audit_ms = (time.perf_counter() - t_k) * 1000
 
@@ -1644,7 +1653,9 @@ elif selected_step == STEP_LABELS[2]:
                     "blockchain1_keccak256_status": "TAMPERED" if k_tampered else "AUTHENTIC",
                     "blockchain2_blake3_status": "TAMPERED" if b_tampered else "AUTHENTIC",
                     "sha256_latency_ms": round(res_sha["t_ms"], 2),
+                    "sha256_hash_ms": round(sha_hash_ms, 4),
                     "keccak256_latency_ms": round(k_audit_ms, 2),
+                    "keccak256_hash_ms": round(k_hash_ms, 4),
                     "blake3_hash_ms": round(b_hash_ms, 4),
                     "blake3_latency_ms": round(b_audit_ms, 4),
                     "original_payload": original_val,
@@ -2018,10 +2029,12 @@ elif selected_step == STEP_LABELS[4]:
         # Hash Time measures BLAKE3 hashing + Merkle-root construction over the
         # full current batch; Verification Time measures the complete audit path
         # (on-chain root query + hashing + root comparison).
-        attack_timing_rows = [h for h in history if h.get("data_mode") in ("Plaintext", "BLAKE3 Hash")
+        attack_timing_rows = [h for h in history if h.get("data_mode") in ("Plaintext", "SHA-256 Hash", "Keccak-256 Hash", "BLAKE3 Hash")
                               and h.get("blake3_hash_ms") is not None
                               and h.get("blake3_latency_ms") is not None]
         attack_hash_times = [float(h["blake3_hash_ms"]) for h in attack_timing_rows]
+        attack_sha_hash_times = [float(h["sha256_hash_ms"]) for h in attack_timing_rows if h.get("sha256_hash_ms") is not None]
+        attack_keccak_hash_times = [float(h["keccak256_hash_ms"]) for h in attack_timing_rows if h.get("keccak256_hash_ms") is not None]
         attack_verify_times = [float(h["blake3_latency_ms"]) for h in attack_timing_rows]
         avg_attack_hash_ms = sum(attack_hash_times) / len(attack_hash_times) if attack_hash_times else None
         avg_attack_verify_ms = sum(attack_verify_times) / len(attack_verify_times) if attack_verify_times else None
@@ -2100,37 +2113,69 @@ elif selected_step == STEP_LABELS[4]:
         else:
             st.info("Pending Test — perform an actual attack simulation in Step 3 to evaluate tampering detection.")
 
-        if bench_rows:
-            bdf = pd.DataFrame(bench_rows)
-            bdf.index = [f"N={n}" for n in bdf["N"]]
+        # ---------- 4.10.3 / 4.10.4: manual Step 3 timing ----------
+        # Show BLAKE3 timing from the actual attack audit; do not require a dataset benchmark.
+        st.markdown("### 4.10.3 Hash Generation Time (SHA-256, Keccak-256 & BLAKE3)")
+        if attack_hash_times:
+            run_count = len(attack_hash_times)
+            timing_data = {
+                "SHA-256 hashing + Merkle-root construction (ms)": attack_sha_hash_times,
+                "Keccak-256 hashing + Merkle-root construction (ms)": attack_keccak_hash_times,
+                "BLAKE3 hashing + Merkle-root construction (ms)": attack_hash_times,
+            }
+            # Keep rows aligned by attack run; older session records without the new
+            # per-algorithm timing fields are omitted from the comparison chart.
+            comparable_rows = [h for h in attack_timing_rows
+                               if h.get("sha256_hash_ms") is not None
+                               and h.get("keccak256_hash_ms") is not None]
+            if comparable_rows:
+                timing_df = pd.DataFrame({
+                    "Attack Run": [f"Run {i + 1}" for i in range(len(comparable_rows))],
+                    "SHA-256 (ms)": [float(h["sha256_hash_ms"]) for h in comparable_rows],
+                    "Keccak-256 (ms)": [float(h["keccak256_hash_ms"]) for h in comparable_rows],
+                    "BLAKE3 (ms)": [float(h["blake3_hash_ms"]) for h in comparable_rows],
+                }).set_index("Attack Run")
+                st.line_chart(timing_df, height=240)
+                avg_sha = timing_df["SHA-256 (ms)"].mean()
+                avg_keccak = timing_df["Keccak-256 (ms)"].mean()
+                avg_blake3 = timing_df["BLAKE3 (ms)"].mean()
+                st.caption(
+                    f"Based on {len(comparable_rows)} manually executed Step 3 attack audit(s). "
+                    f"Average hash-generation time: SHA-256 {avg_sha:.4f} ms; "
+                    f"Keccak-256 {avg_keccak:.4f} ms; BLAKE3 {avg_blake3:.4f} ms. "
+                    "Each measurement covers full-batch hash generation and Merkle-root construction."
+                )
+            else:
+                st.caption("New Step 3 attack runs are required to populate all three algorithm timings.")
+        else:
+            st.caption("Pending Test — perform an actual Step 3 attack to record hash-generation times.")
 
-            # ---------- 4.10.3 ----------
-            st.markdown("### 4.10.3 BLAKE3 Hash Generation Time")
-            st.line_chart(bdf[["b_hash_ms", "file_b_ms", "k_hash_ms"]].rename(columns={
-                "b_hash_ms": "BLAKE3 (per-record + tree)", "file_b_ms": "BLAKE3 (whole file)", "k_hash_ms": "Keccak-256 (ref)"}), height=240)
+        st.markdown("### 4.10.4 Integrity Verification Time")
+        if attack_verify_times:
+            verify_df = pd.DataFrame({
+                "Attack Run": [f"Run {i + 1}" for i in range(len(attack_verify_times))],
+                "BLAKE3 verification audit (ms)": attack_verify_times,
+            }).set_index("Attack Run")
+            st.line_chart(verify_df, height=220)
+            st.caption(f"Based on {len(attack_verify_times)} manually executed Step 3 audit(s); average: {avg_attack_verify_ms:.4f} ms.")
+        else:
+            st.caption("Pending Test — perform an actual Step 3 attack to record verification time.")
 
-            # ---------- 4.10.4 ----------
-            st.markdown("### 4.10.4 Integrity Verification Time")
-            st.bar_chart(bdf[["v_hash_ms", "v_query_ms", "v_cmp_ms"]].rename(columns={
-                "v_hash_ms": "1. Compute BLAKE3", "v_query_ms": "2. Query contract", "v_cmp_ms": "3. Compare"}), height=240)
-            st.caption("Stacked = total verification time per log size. Sizes below full N are timing-only (compared against the full-batch root).")
-
-            # ---------- 4.10.5 ----------
+        # CPU/memory are not measured by the manual attack handler. Keep this section
+        # out of the way unless a benchmark has explicitly populated the measurements.
+        bdf = pd.DataFrame(bench_rows) if bench_rows else None
+        if bdf is not None and not bdf.empty:
             st.markdown("### 4.10.5 CPU and Memory Consumption")
             cc1, cc2 = st.columns(2)
             with cc1:
-                if psutil is None:
-                    pass  # CPU usage display is skipped when psutil is unavailable.
-                else:
+                if psutil is not None and {"cpu_hash", "cpu_verify"}.issubset(bdf.columns):
                     st.markdown("**CPU % (hashing vs verification)**")
                     st.line_chart(bdf[["cpu_hash", "cpu_verify"]].rename(columns={"cpu_hash": "Hashing", "cpu_verify": "Verification"}), height=220)
             with cc2:
-                st.markdown("**Peak memory MB (hashing vs verification)**")
-                st.line_chart(bdf[["mem_hash_mb", "mem_verify_mb"]].rename(columns={"mem_hash_mb": "Hashing", "mem_verify_mb": "Verification"}), height=220)
+                if {"mem_hash_mb", "mem_verify_mb"}.issubset(bdf.columns):
+                    st.markdown("**Peak memory MB (hashing vs verification)**")
+                    st.line_chart(bdf[["mem_hash_mb", "mem_verify_mb"]].rename(columns={"mem_hash_mb": "Hashing", "mem_verify_mb": "Verification"}), height=220)
             st.caption("CPU is process-wide (includes Streamlit); memory is peak Python allocation via tracemalloc.")
-        else:
-            st.info("Pending Test — timing and CPU/memory measurements are not run automatically. They require a separately executed benchmark.")
-            bdf = None
 
         # ---------- 4.10.6 ----------
         st.markdown("### 4.10.6 Storage Footprint Reduction Ratio (SRR)")
