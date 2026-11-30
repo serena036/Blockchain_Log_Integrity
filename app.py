@@ -1,7 +1,7 @@
 import streamlit as st
 import pandas as pd
 import json, time, random, sqlite3, hashlib, re, math, os, tracemalloc
-from datetime import datetime
+from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from collections import Counter
 from Crypto.Hash import keccak
@@ -71,6 +71,30 @@ def ingest_dataframe(df: pd.DataFrame, seed: int = 42):
         rec["salt_hex"] = rng.randbytes(SALT_BYTES).hex()
         records.append(rec)
     return df, records, csv_cols, sql_cols, target_col
+
+def generate_sample_logs(num_rows: int = 25, seed: int = 42) -> pd.DataFrame:
+    rng = random.Random(seed)
+    levels = ["INFO", "WARN", "ERROR", "AUDIT"]
+    services = ["auth-service", "payment-gateway", "api-edge", "kernel-audit", "db-replica"]
+    actions = [
+        "User login verified via MFA token",
+        "Transaction batch settled with clearing node",
+        "Privilege escalation attempt blocked by policy",
+        "Configuration checksum validated on startup",
+        "Session token rotated for service account",
+        "Firewall rule table reloaded without error",
+    ]
+    base_ts = int(datetime(2026, 1, 15, 8, 0, 0, tzinfo=timezone.utc).timestamp())
+    rows = []
+    for i in range(num_rows):
+        ts_str = datetime.fromtimestamp(base_ts + i * 17, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        rows.append({
+            "Timestamp": ts_str,
+            "Level": rng.choice(levels),
+            "Service": rng.choice(services),
+            "Content": f"[EVT-{1000 + i}] {rng.choice(actions)} (node={rng.randint(1, 8)})"
+        })
+    return pd.DataFrame(rows)
 
 # --- Module 2: Centralized Baseline (SHA-256) ---
 def sha256_canonical_payload(fields, csv_cols) -> bytes:
@@ -232,11 +256,10 @@ def get_record_field_value(ing: dict, idx: int, data_type: str) -> str:
         return ing["sha_entry_hexes"][idx]
     elif data_type == "Keccak-256 Hash":
         return ing["k_leaves"][idx].hex()
-    else:  # BLAKE3 Hash
+    else:
         return ing["b_leaves"][idx].hex()
 
 def find_closest_record(query_str: str, ing: dict, mode: str):
-    """Find the most similar record in the ingested dataset by plaintext or hash."""
     best_idx = 0
     best_score = -1.0
     best_ref = ""
@@ -253,7 +276,7 @@ def find_closest_record(query_str: str, ing: dict, mode: str):
         elif mode == "Keccak-256 Hash":
             ref_val = ing["k_leaves"][idx].hex()
             score = compute_string_similarity(clean_q.lower(), ref_val.lower())
-        else:  # BLAKE3 Hash
+        else:
             ref_val = ing["b_leaves"][idx].hex()
             score = compute_string_similarity(clean_q.lower(), ref_val.lower())
 
@@ -265,12 +288,6 @@ def find_closest_record(query_str: str, ing: dict, mode: str):
     return best_idx, best_score, best_ref
 
 def extract_char_edit_vectors(reference: str, tampered: str) -> list[str]:
-    """
-    Decompose exact character-level differences into primitive vectors:
-    - Modification (in-place character replacement)
-    - Insertion (+N characters added)
-    - Deletion (-M characters removed)
-    """
     matcher = SequenceMatcher(None, reference, tampered)
     inserted = 0
     deleted = 0
@@ -310,13 +327,6 @@ def classify_attack_comprehensive(
     is_hash_mode: bool,
     hash_algo_label: str
 ):
-    """
-    Automatically detect single or multi-vector combination attacks:
-    - Pure Insertion / Deletion / Modification / Reordering
-    - Combination of Modification + Deletion, Modification + Insertion, Insertion + Deletion,
-      Modification + Insertion + Deletion
-    - Reordering + Modification / Insertion / Deletion
-    """
     if user_payload == original_val:
         return False, False, "Authentic (No Tampering)"
 
@@ -363,7 +373,6 @@ def classify_attack_comprehensive(
     return True, False, f"{prefix}Tampering Attack{algo_tag} on Record #{target_idx}"
 
 def parse_forged_digest_bytes(hex_str: str, fallback_hash_fn) -> bytes:
-    """Convert a tampered hex digest string into 32 bytes for Merkle leaf replacement."""
     clean = hex_str.strip().removeprefix("0x").removeprefix("0X")
     if not clean:
         return b"\x00" * 32
@@ -595,16 +604,16 @@ def format_byte_size(num_bytes: int) -> str:
         return f"{num_bytes / 1024:.2f} KB ({num_bytes:,} B)"
     return f"{num_bytes / (1024 ** 2):.2f} MB ({num_bytes:,} B)"
 
-# --- Step 5 helpers (FYP Section 4.10) ---
+# --- Step 5 helpers (FYP Section 4.10 & 4.11) ---
 STORED_RECORD_FIELDS = {
-    "BLAKE3 hash (bytes32)": 32,
+    "Merkle root hash (bytes32)": 32,
     "Log/batch identifier (uint256)": 32,
     "Record count (uint256)": 32,
     "Timestamp (uint256)": 32,
     "Submitter (address)": 20,
 }
 VECTORS = ["Edit", "Delete", "Insert", "Multiple / Combination", "Reordering"]
-SYSTEMS = [  # name, history status key, history modes, control FP key, suite flag key, t4 valid key
+SYSTEMS = [
     ("SHA-256", "baseline_sha256_status", ("Plaintext", "SHA-256 Hash"), "sha_false_positive", "sha_flag", None),
     ("Keccak-256", "blockchain1_keccak256_status", ("Plaintext", "Keccak-256 Hash"), "keccak_false_positive", "k_flag", "k_valid"),
     ("BLAKE3", "blockchain2_blake3_status", ("Plaintext", "BLAKE3 Hash"), "blake3_false_positive", "b_flag", "b_valid"),
@@ -629,18 +638,29 @@ def mutate_records(records, target_col, scenario, rng):
     recs = [dict(r) for r in records]
     n = len(recs)
     if scenario == "Edit":
-        i = rng.randrange(n); recs[i][target_col] += " x"
+        i = rng.randrange(n)
+        orig = str(recs[i][target_col])
+        pos = rng.randrange(len(orig)) if orig else 0
+        recs[i][target_col] = (orig[:pos] + chr((ord(orig[pos]) + 1) % 126 or 33) + orig[pos + 1:]) if orig else "1"
     elif scenario == "Delete":
-        if n < 2: return None
+        if n < 2:
+            return None
         recs.pop(rng.randrange(n))
     elif scenario == "Insert":
-        pos = rng.randrange(n); new = dict(recs[pos])
-        new[target_col] = f"injected-{rng.randrange(10**6)}"
+        pos = rng.randrange(n)
+        new = dict(recs[pos])
+        new[target_col] = f"{recs[pos][target_col]}-{rng.randrange(10**6)}"
         new["salt_hex"] = rng.randbytes(SALT_BYTES).hex()
         recs.insert(pos, new)
+    elif scenario == "Reordering":
+        if n < 2:
+            return None
+        i, j = rng.sample(range(n), 2)
+        recs[i], recs[j] = recs[j], recs[i]
     elif scenario == "Multiple / Combination":
         for i in rng.sample(range(n), min(3, n)):
-            recs[i][target_col] += f" m{rng.randrange(100)}"
+            orig = str(recs[i][target_col])
+            recs[i][target_col] = f"{orig}#{rng.randrange(1000)}"
     return recs
 
 def run_tamper_suite(ing, contract, sealed, trials, seed=7):
@@ -650,15 +670,17 @@ def run_tamper_suite(ing, contract, sealed, trials, seed=7):
     on_k = contract.functions.getBatch(sealed["keccak"]["batch_id"]).call()
     anchor = ing["central_anchor"]
     rows = []
-    for sc in ["Edit", "Delete", "Insert", "Multiple / Combination", "Authentic (Control)"]:
+    for sc in ["Edit", "Delete", "Insert", "Reordering", "Multiple / Combination", "Authentic (Control)"]:
         for _ in range(trials):
             recs = records if sc.startswith("Authentic") else mutate_records(records, target_col, sc, rng)
-            if recs is None: continue
+            if recs is None:
+                continue
             b_root = build_merkle_tree([hash_record(r, csv_cols, blake3_256) for r in recs], blake3_256)[-1][0]
             k_root = build_merkle_tree([hash_record(r, csv_cols, keccak256) for r in recs], keccak256)[-1][0]
             head, root, cnt = sha_candidate_state(recs, csv_cols)
             rows.append({
-                "scenario": sc, "truth": not sc.startswith("Authentic"),
+                "scenario": sc,
+                "truth": not sc.startswith("Authentic"),
                 "b_flag": b_root != bytes(on_b[0]) or len(recs) != on_b[1],
                 "k_flag": k_root != bytes(on_k[0]) or len(recs) != on_k[1],
                 "sha_flag": head != anchor["head_hash"] or root != anchor["merkle_root"] or cnt != anchor["count"],
@@ -666,15 +688,22 @@ def run_tamper_suite(ing, contract, sealed, trials, seed=7):
     return rows
 
 def cpu_percent_of(fn, reps=3):
-    if psutil is None: return None
-    p = psutil.Process(os.getpid()); c0 = p.cpu_times(); t0 = time.perf_counter()
-    for _ in range(reps): fn()
-    wall = time.perf_counter() - t0; c1 = p.cpu_times()
+    if psutil is None:
+        return None
+    p = psutil.Process(os.getpid())
+    c0 = p.cpu_times()
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        fn()
+    wall = time.perf_counter() - t0
+    c1 = p.cpu_times()
     return ((c1.user - c0.user) + (c1.system - c0.system)) / max(wall, 1e-9) * 100
 
 def peak_mem_mb(fn):
-    tracemalloc.start(); fn()
-    _, peak = tracemalloc.get_traced_memory(); tracemalloc.stop()
+    tracemalloc.start()
+    fn()
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
     return peak / 1024 ** 2
 
 def run_scaling_benchmark(ing, contract, sealed, repeats=3, points=5):
@@ -687,17 +716,28 @@ def run_scaling_benchmark(ing, contract, sealed, repeats=3, points=5):
         sub = recs_all[:m]
         raw = ing["df"].iloc[:m].to_csv(index=False).encode("utf-8")
 
-        def b_hash(): return build_merkle_tree([hash_record(r, csv_cols, blake3_256) for r in sub], blake3_256)[-1][0]
-        def k_hash(): return build_merkle_tree([hash_record(r, csv_cols, keccak256) for r in sub], keccak256)[-1][0]
+        def b_hash():
+            return build_merkle_tree([hash_record(r, csv_cols, blake3_256) for r in sub], blake3_256)[-1][0]
+
+        def k_hash():
+            return build_merkle_tree([hash_record(r, csv_cols, keccak256) for r in sub], keccak256)[-1][0]
+
         def b_verify():
-            root = b_hash(); oc = contract.functions.getBatch(batch_b).call(); return root == bytes(oc[0])
+            root = b_hash()
+            oc = contract.functions.getBatch(batch_b).call()
+            return root == bytes(oc[0])
+
         def k_verify():
-            root = k_hash(); oc = contract.functions.getBatch(batch_k).call(); return root == bytes(oc[0])
+            root = k_hash()
+            oc = contract.functions.getBatch(batch_k).call()
+            return root == bytes(oc[0])
 
         def avg_ms(fn):
             ts = []
             for _ in range(repeats):
-                t = time.perf_counter(); fn(); ts.append((time.perf_counter() - t) * 1000)
+                t = time.perf_counter()
+                fn()
+                ts.append((time.perf_counter() - t) * 1000)
             return sum(ts) / len(ts)
 
         parts = []
@@ -710,13 +750,20 @@ def run_scaling_benchmark(ing, contract, sealed, repeats=3, points=5):
         h, q, c = [sum(p[i] for p in parts) / len(parts) for i in range(3)]
 
         out.append({
-            "N": m, "raw_bytes": len(raw),
-            "b_hash_ms": avg_ms(b_hash), "k_hash_ms": avg_ms(k_hash),
+            "N": m,
+            "raw_bytes": len(raw),
+            "b_hash_ms": avg_ms(b_hash),
+            "k_hash_ms": avg_ms(k_hash),
             "file_b_ms": avg_ms(lambda: blake3_256(raw)),
-            "v_hash_ms": h, "v_query_ms": q, "v_cmp_ms": c, "b_verify_ms": h + q + c,
+            "v_hash_ms": h,
+            "v_query_ms": q,
+            "v_cmp_ms": c,
+            "b_verify_ms": h + q + c,
             "k_verify_ms": avg_ms(k_verify),
-            "cpu_hash": cpu_percent_of(b_hash, repeats), "cpu_verify": cpu_percent_of(b_verify, repeats),
-            "mem_hash_mb": peak_mem_mb(b_hash), "mem_verify_mb": peak_mem_mb(b_verify),
+            "cpu_hash": cpu_percent_of(b_hash, repeats),
+            "cpu_verify": cpu_percent_of(b_verify, repeats),
+            "mem_hash_mb": peak_mem_mb(b_hash),
+            "mem_verify_mb": peak_mem_mb(b_verify),
         })
     return out
 
@@ -724,24 +771,36 @@ def run_scaling_benchmark(ing, contract, sealed, repeats=3, points=5):
 def sha256_bytes(data: bytes) -> bytes:
     return hashlib.sha256(data).digest()
 
-# Registries: add an entry here and every security test, table and chart picks it up automatically.
 HASH_FUNCS = {"SHA-256": sha256_bytes, "Keccak-256": keccak256, "BLAKE3": blake3_256}
-ANCHORED = {"Keccak-256": "keccak", "BLAKE3": "blake3"}   # hash name -> key inside st.session_state["sealed"]
-CENTRAL = "SHA-256"                                        # centralized baseline system
-IDEAL_AVALANCHE_PCT = 50.0                                 # mathematical ideal, not a tuned value
+ANCHORED = {"Keccak-256": "keccak", "BLAKE3": "blake3"}
+CENTRAL = "SHA-256"
+IDEAL_AVALANCHE_PCT = 50.0
 
-# Literature-based properties (cannot be measured by code). Editable in the UI.
 HASH_PROFILES = {
-    "SHA-256": {"Construction": "Merkle–Damgård", "Length-extension attack": "Vulnerable",
-                "Standardization": "NIST FIPS 180-4", "Cryptanalysis maturity": "Very long (2001)",
-                "Security margin": "Large", "Native EVM verification": "Precompile"},
-    "Keccak-256": {"Construction": "Sponge", "Length-extension attack": "Immune",
-                   "Standardization": "Ethereum variant (SHA-3 uses different padding, FIPS 202)",
-                   "Cryptanalysis maturity": "Long (SHA-3 competition winner)",
-                   "Security margin": "Very large", "Native EVM verification": "Native opcode"},
-    "BLAKE3": {"Construction": "Merkle tree + ChaCha-based compression", "Length-extension attack": "Immune",
-               "Standardization": "Not NIST-standardized", "Cryptanalysis maturity": "Short (2020)",
-               "Security margin": "Smaller (fewer rounds, built for speed)", "Native EVM verification": "None (off-chain only)"},
+    "SHA-256": {
+        "Construction": "Merkle–Damgård",
+        "Length-extension attack": "Vulnerable",
+        "Standardization": "NIST FIPS 180-4",
+        "Cryptanalysis maturity": "Very long (2001)",
+        "Security margin": "Large",
+        "Native EVM verification": "Precompile"
+    },
+    "Keccak-256": {
+        "Construction": "Sponge",
+        "Length-extension attack": "Immune",
+        "Standardization": "Ethereum variant (SHA-3 uses different padding, FIPS 202)",
+        "Cryptanalysis maturity": "Long (SHA-3 competition winner)",
+        "Security margin": "Very large",
+        "Native EVM verification": "Native opcode"
+    },
+    "BLAKE3": {
+        "Construction": "Merkle tree + ChaCha-based compression",
+        "Length-extension attack": "Immune",
+        "Standardization": "Not NIST-standardized",
+        "Cryptanalysis maturity": "Short (2020)",
+        "Security margin": "Smaller (fewer rounds, built for speed)",
+        "Native EVM verification": "None (off-chain only)"
+    },
 }
 
 def digest_bits(fn) -> int:
@@ -756,13 +815,16 @@ def merkle_root_for(recs, csv_cols, fn) -> bytes:
 def fetch_onchain(contract, sealed):
     out = {}
     for name, key in ANCHORED.items():
-        oc = contract.functions.getBatch(sealed[key]["batch_id"]).call()
-        out[name] = (bytes(oc[0]), oc[1])
+        if key in sealed:
+            oc = contract.functions.getBatch(sealed[key]["batch_id"]).call()
+            out[name] = (bytes(oc[0]), oc[1])
     return out
 
 def detect_against_chain(recs, csv_cols, onchain):
-    return {name: merkle_root_for(recs, csv_cols, HASH_FUNCS[name]) != root or len(recs) != cnt
-            for name, (root, cnt) in onchain.items()}
+    return {
+        name: merkle_root_for(recs, csv_cols, HASH_FUNCS[name]) != root or len(recs) != cnt
+        for name, (root, cnt) in onchain.items()
+    }
 
 def run_avalanche_test(ing, trials, seed=11):
     """Flip one random input bit; record % of output bits that change."""
@@ -771,1340 +833,737 @@ def run_avalanche_test(ing, trials, seed=11):
     bits = {nm: digest_bits(fn) for nm, fn in HASH_FUNCS.items()}
     out = {nm: [] for nm in HASH_FUNCS}
     for _ in range(trials):
-        p = bytearray(rng.choice(payloads))
-        bit = rng.randrange(len(p) * 8)
-        q = bytearray(p)
-        q[bit // 8] ^= 1 << (bit % 8)
+        raw = bytearray(rng.choice(payloads))
+        if not raw:
+            continue
+        byte_idx = rng.randrange(len(raw))
+        bit_mask = 1 << rng.randrange(8)
+        flipped = bytearray(raw)
+        flipped[byte_idx] ^= bit_mask
         for nm, fn in HASH_FUNCS.items():
-            out[nm].append(bit_diff(fn(bytes(p)), fn(bytes(q))) / bits[nm] * 100)
+            d1 = fn(bytes(raw))
+            d2 = fn(bytes(flipped))
+            out[nm].append(bit_diff(d1, d2) / bits[nm] * 100.0)
     return out
 
-def measure_hash_speed(ing, reps=3):
-    payloads = [canonical_record_payload(r, ing["csv_cols"]) for r in ing["records"]]
-    total_bytes = sum(len(p) for p in payloads)
-    out = {}
-    for nm, fn in HASH_FUNCS.items():
-        best = float("inf")
-        for _ in range(reps):
-            t = time.perf_counter()
-            for p in payloads:
-                fn(p)
-            best = min(best, time.perf_counter() - t)
-        out[nm] = {"us_per_hash": best / len(payloads) * 1e6,
-                   "mb_per_s": total_bytes / 1024 ** 2 / max(best, 1e-9)}
-    return out
+# --- 4.10.6 Blockchain Immutability Automated Tests (Data-Driven) ---
+def _build_realistic_forged_root(ing: dict, hash_fn) -> bytes:
+    """Derive a realistic forged Merkle root by mutating the current dataset's first record."""
+    records = ing["records"]
+    csv_cols = ing["csv_cols"]
+    target_col = ing["target_col"]
+    forged_recs = [dict(r) for r in records]
+    orig_val = str(forged_recs[0][target_col])
+    if orig_val:
+        flipped = chr((ord(orig_val[0]) + 1) % 126 or 33) + orig_val[1:]
+    else:
+        flipped = "1"
+    forged_recs[0][target_col] = flipped
+    return merkle_root_for(forged_recs, csv_cols, hash_fn)
 
-def run_insider_attack(ing, contract, sealed, trials, seed=21):
-    """Insider edits a record AND recomputes every centralized hash, chain, Merkle root and stored anchor."""
-    rng = random.Random(seed)
-    records, csv_cols, sql_cols, target_col = ing["records"], ing["csv_cols"], ing["sql_cols"], ing["target_col"]
-    onchain = fetch_onchain(contract, sealed)
-    rows = []
-    for _ in range(trials):
-        recs = mutate_records(records, target_col, "Edit", rng)
-        conn, forged_anchor, _, _ = setup_central_baseline(recs, csv_cols, sql_cols)
-        res = verify_central(conn, forged_anchor, csv_cols, sql_cols, mode="anchored")
-        conn.close()
-        rows.append({CENTRAL: res["tampered"], **detect_against_chain(recs, csv_cols, onchain)})
-    return rows
+def run_immutability_tests(contract, owner, attacker, sealed, ing):
+    """
+    Dynamically tests on-chain immutability guarantees using current dataset & anchored batches:
+    1. Access control (onlyOwner rejects non-owner writes)
+    2. Write-once protection (batchExists rejects duplicate batch IDs)
+    3. State immutability (no update/delete mutators in ABI; stored on-chain tuples unchanged)
+    """
+    results = []
+    n_records = len(ing["records"])
 
-# Edge-case registry: add a function here and it appears in the UI. Return None if not applicable.
-def _edge_whitespace(recs, col, rng):
-    recs[rng.randrange(len(recs))][col] += " "; return recs
+    before_snapshots = {
+        algo_name: contract.functions.getBatch(sealed[key]["batch_id"]).call()
+        for algo_name, key in ANCHORED.items()
+        if key in sealed
+    }
 
-def _edge_newline(recs, col, rng):
-    recs[rng.randrange(len(recs))][col] += "\n"; return recs
+    first_algo = next(iter(ANCHORED.keys()))
+    forged_root = _build_realistic_forged_root(ing, HASH_FUNCS[first_algo])
 
-def _edge_unicode(recs, col, rng):
-    i = rng.randrange(len(recs)); txt = recs[i][col]
-    recs[i][col] = txt.replace("a", "\u0430", 1) if "a" in txt else txt + "\u200b"; return recs
+    # Test 1: Non-owner write rejected
+    fresh_id = get_next_available_batch_id(contract)
+    t1_pass = False
+    t1_detail = ""
+    try:
+        contract.functions.anchorRoot(fresh_id, forged_root, n_records).transact({"from": attacker})
+        t1_detail = f"Non-owner ({attacker[:10]}...) unexpectedly anchored Batch #{fresh_id}"
+    except Exception as exc:
+        err = str(exc)
+        t1_pass = "Only owner" in err or "revert" in err.lower()
+        t1_detail = f"Rejected tx from {attacker[:10]}... ({err.splitlines()[0][:70]})"
 
-def _edge_swap(recs, col, rng):
-    if len(recs) < 2: return None
-    i, j = rng.sample(range(len(recs)), 2); recs[i], recs[j] = recs[j], recs[i]; return recs
+    results.append({
+        "Security Property": "Access Control (onlyOwner)",
+        "Test Scenario": f"Non-owner ({attacker[:8]}...) calls anchorRoot() for Batch #{fresh_id} ({n_records} records)",
+        "Observed Result": t1_detail,
+        "Status": "PASS" if t1_pass else "FAIL"
+    })
 
-def _edge_truncate(recs, col, rng):
-    return recs[:-1] if len(recs) >= 2 else None
+    # Test 2: Duplicate batch ID rejected (write-once)
+    dup_failures = []
+    dup_checked = []
+    for algo_name, key in ANCHORED.items():
+        if key not in sealed:
+            continue
+        bid = sealed[key]["batch_id"]
+        cand_forged = _build_realistic_forged_root(ing, HASH_FUNCS[algo_name])
+        try:
+            contract.functions.anchorRoot(bid, cand_forged, n_records).transact({"from": owner})
+            dup_failures.append(f"{algo_name} Batch #{bid} was overwritten")
+        except Exception as exc:
+            err = str(exc)
+            if "Batch already exists" in err or "revert" in err.lower():
+                dup_checked.append(f"{algo_name} Batch #{bid}")
+            else:
+                dup_failures.append(f"{algo_name} Batch #{bid}: {err.splitlines()[0][:50]}")
 
-EDGE_SCENARIOS = {
-    "Whitespace added": _edge_whitespace,
-    "Trailing newline": _edge_newline,
-    "Unicode lookalike": _edge_unicode,
-    "Swap two records": _edge_swap,
-    "Truncate last record": _edge_truncate,
-}
-
-def run_edge_cases(ing, contract, sealed, scenarios, trials, seed=31):
-    rng = random.Random(seed)
-    records, csv_cols, target_col = ing["records"], ing["csv_cols"], ing["target_col"]
-    onchain = fetch_onchain(contract, sealed)
-    anchor = ing["central_anchor"]
-    rows = []
-    for sc in scenarios:
-        for _ in range(trials):
-            recs = EDGE_SCENARIOS[sc]([dict(r) for r in records], target_col, rng)
-            if recs is None: continue
-            head, root, cnt = sha_candidate_state(recs, csv_cols)
-            central_flag = head != anchor["head_hash"] or root != anchor["merkle_root"] or cnt != anchor["count"]
-            rows.append({"scenario": sc, CENTRAL: central_flag, **detect_against_chain(recs, csv_cols, onchain)})
-    return rows
-
-# ==============================================================================
-# NAVIGATION & SESSION STATE INITIALIZATION
-# ==============================================================================
-if "active_step_idx" not in st.session_state:
-    st.session_state["active_step_idx"] = 0
-
-if "attack_history" not in st.session_state:
-    st.session_state["attack_history"] = []
-
-if "t3_control_runs" not in st.session_state:
-    st.session_state["t3_control_runs"] = []
-
-if "t4_proof_runs" not in st.session_state:
-    st.session_state["t4_proof_runs"] = []
-
-def go_to_step(step_index: int):
-    st.session_state["active_step_idx"] = step_index
-
-def render_browser_tabs():
-    """Render a browser-tab-style navigation bar without radio-button point form."""
-    st.markdown(
-        """
-        <style>
-        div[data-testid="stHorizontalBlock"].browser-tab-row {
-            gap: 4px;
-            border-bottom: 1px solid rgba(128, 128, 128, 0.35);
-            padding-bottom: 0px;
-            margin-bottom: 1rem;
-        }
-        /* Active tab styled like a raised browser tab */
-        div[data-testid="stButton"] > button[kind="primary"].browser-tab-btn,
-        div[data-testid="stHorizontalBlock"] div[data-testid="stButton"] > button[kind="primary"] {
-            border-radius: 10px 10px 0px 0px;
-            border: 1px solid rgba(128, 128, 128, 0.35);
-            border-bottom: 2px solid transparent;
-            border-top: 3px solid #2b7de9;
-            background-color: var(--background-color, #ffffff);
-            color: var(--text-color, #111827);
-            font-weight: 600;
-            padding: 0.55rem 0.65rem;
-            box-shadow: 0 -1px 4px rgba(0, 0, 0, 0.06);
-        }
-        /* Inactive tab styled like a background browser tab */
-        div[data-testid="stHorizontalBlock"] div[data-testid="stButton"] > button[kind="secondary"] {
-            border-radius: 10px 10px 0px 0px;
-            border: 1px solid rgba(128, 128, 128, 0.22);
-            border-bottom: 1px solid rgba(128, 128, 128, 0.35);
-            background-color: rgba(128, 128, 128, 0.10);
-            color: var(--text-color, #4b5563);
-            font-weight: 400;
-            padding: 0.55rem 0.65rem;
-        }
-        div[data-testid="stHorizontalBlock"] div[data-testid="stButton"] > button[kind="secondary"]:hover {
-            background-color: rgba(128, 128, 128, 0.18);
-            border-color: rgba(128, 128, 128, 0.4);
-        }
-        </style>
-        """,
-        unsafe_allow_html=True
+    t2_pass = len(dup_checked) > 0 and len(dup_failures) == 0
+    t2_detail = (
+        f"Overwrite blocked on {', '.join(dup_checked)}"
+        if t2_pass else "; ".join(dup_failures)
     )
 
-    tab_titles = [
-        "1️⃣ Ingestion & 3 Hashes",
-        "2️⃣ EVM Anchoring",
-        "3️⃣ Attack & Audit",
-        "4️⃣ Inclusion Proof",
-        "5️⃣ Evaluation & Report"
+    results.append({
+        "Security Property": "Write-Once Enforcement (batchExists)",
+        "Test Scenario": f"Owner ({owner[:8]}...) re-submits existing batch IDs with forged root",
+        "Observed Result": t2_detail,
+        "Status": "PASS" if t2_pass else "FAIL"
+    })
+
+    # Test 3: Append-only state immutability (ABI check + byte-level tuple comparison)
+    mutator_fns = [
+        fn["name"] for fn in contract.abi
+        if fn.get("type") == "function"
+        and fn.get("stateMutability") not in ("view", "pure")
+        and fn["name"] != "anchorRoot"
     ]
-    active_idx = st.session_state["active_step_idx"]
-    cols = st.columns(len(tab_titles), gap="small")
-    for idx, (col, title) in enumerate(zip(cols, tab_titles)):
-        with col:
-            st.button(
-                title,
-                key=f"top_browser_tab_{idx}",
-                type="primary" if idx == active_idx else "secondary",
-                use_container_width=True,
-                on_click=go_to_step,
-                args=(idx,)
-            )
-    st.markdown("<hr style='margin-top: -12px; margin-bottom: 18px; border: none; border-top: 1px solid rgba(128,128,128,0.35);'/>", unsafe_allow_html=True)
+    after_snapshots = {
+        algo_name: contract.functions.getBatch(sealed[key]["batch_id"]).call()
+        for algo_name, key in ANCHORED.items()
+        if key in sealed
+    }
+    state_intact = (before_snapshots == after_snapshots)
+    t3_pass = (len(mutator_fns) == 0) and state_intact
+    t3_detail = (
+        f"0 mutator methods in ABI; {len(after_snapshots)} anchored batch tuples byte-identical"
+        if t3_pass else f"Mutators={mutator_fns}, state_intact={state_intact}"
+    )
+
+    results.append({
+        "Security Property": "Append-Only State Immutability",
+        "Test Scenario": "Contract ABI mutator audit & post-attack on-chain tuple comparison",
+        "Observed Result": t3_detail,
+        "Status": "PASS" if t3_pass else "FAIL"
+    })
+
+    return results
+
+# --- 4.10.7 Forensic Evidence Reliability Evaluation (Data-Driven) ---
+def run_forensic_reliability_eval(ing, contract, sealed, trials=None, seed=21):
+    """
+    Quantifies 4 forensic evidence reliability metrics dynamically from the current dataset:
+    1. Tampering localization accuracy (per-record O(log N) Merkle inclusion proof pinpoint rate)
+    2. Independent DB-free verification rate (verified solely via on-chain root + proof)
+    3. Temporal & submitter attribution completeness (block.timestamp + msg.sender on-chain)
+    4. Exportable chain-of-custody package readiness
+    """
+    rng = random.Random(seed)
+    records = ing["records"]
+    csv_cols = ing["csv_cols"]
+    target_col = ing["target_col"]
+    n = len(records)
+
+    if trials is None:
+        total_trials = min(n, max(1, math.ceil(n * 0.2)))
+    else:
+        total_trials = min(n, max(1, int(trials)))
+
+    onchain_data = {}
+    trees = {}
+    for algo_name, key in ANCHORED.items():
+        if key not in sealed:
+            continue
+        fn = HASH_FUNCS[algo_name]
+        bid = sealed[key]["batch_id"]
+        oc_root, oc_cnt, oc_ts, oc_submitter = contract.functions.getBatch(bid).call()
+        leaves = [hash_record(r, csv_cols, fn) for r in records]
+        trees[algo_name] = build_merkle_tree(leaves, fn)
+        onchain_data[algo_name] = {
+            "batch_id": bid,
+            "root_bytes": bytes(oc_root),
+            "root_hex": bytes(oc_root).hex(),
+            "count": oc_cnt,
+            "timestamp": oc_ts,
+            "timestamp_iso": datetime.fromtimestamp(oc_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "submitter": oc_submitter,
+            "gas_used": sealed[key].get("gas_used"),
+        }
+
+    # Metric 1: Per-record tampering localization accuracy
+    sample_indices = rng.sample(range(n), total_trials) if n > 0 else []
+    exact_pinpoints = 0
+
+    for tampered_idx in sample_indices:
+        mutated_records = [dict(r) for r in records]
+        orig_text = str(mutated_records[tampered_idx][target_col])
+        if orig_text:
+            pos = rng.randrange(len(orig_text))
+            mutated_char = chr((ord(orig_text[pos]) + 1) % 126 or 33)
+            mutated_records[tampered_idx][target_col] = orig_text[:pos] + mutated_char + orig_text[pos + 1:]
+        else:
+            mutated_records[tampered_idx][target_col] = "1"
+
+        all_algos_exact = True
+        for algo_name, info in onchain_data.items():
+            fn = HASH_FUNCS[algo_name]
+            tree = trees[algo_name]
+            flagged = []
+            for idx in range(n):
+                proof = generate_merkle_proof(tree, idx)
+                cand_leaf = hash_record(mutated_records[idx], csv_cols, fn)
+                if not verify_merkle_proof(cand_leaf, proof, info["root_bytes"], fn):
+                    flagged.append(idx)
+            if flagged != [tampered_idx]:
+                all_algos_exact = False
+                break
+
+        if all_algos_exact:
+            exact_pinpoints += 1
+
+    localization_acc = (exact_pinpoints / total_trials * 100.0) if total_trials > 0 else 0.0
+
+    # Metric 2: Independent DB-free verification rate
+    standalone_verified = 0
+    for idx in range(n):
+        all_ok = True
+        for algo_name, info in onchain_data.items():
+            fn = HASH_FUNCS[algo_name]
+            proof = generate_merkle_proof(trees[algo_name], idx)
+            leaf = hash_record(records[idx], csv_cols, fn)
+            if not verify_merkle_proof(leaf, proof, info["root_bytes"], fn):
+                all_ok = False
+                break
+        if all_ok:
+            standalone_verified += 1
+    standalone_rate = (standalone_verified / n * 100.0) if n > 0 else 0.0
+
+    # Metric 3: On-chain temporal & submitter attribution completeness
+    valid_anchors = sum(
+        1 for info in onchain_data.values()
+        if info["timestamp"] > 0
+        and Web3.is_address(info["submitter"])
+        and info["submitter"] != "0x0000000000000000000000000000000000000000"
+    )
+    attribution_score = (valid_anchors / len(onchain_data) * 100.0) if onchain_data else 0.0
+
+    sample_tree = next(iter(trees.values()), [])
+    proof_depth = len(generate_merkle_proof(sample_tree, 0)) if n > 0 and sample_tree else 0
+
+    return {
+        "localization_acc": localization_acc,
+        "exact_pinpoints": exact_pinpoints,
+        "total_trials": total_trials,
+        "standalone_rate": standalone_rate,
+        "standalone_verified": standalone_verified,
+        "total_records": n,
+        "attribution_score": attribution_score,
+        "proof_depth": proof_depth,
+        "onchain_data": onchain_data,
+    }
+
+def build_forensic_evidence_report(ing, immutability_rows, forensic_metrics, attack_history):
+    """Packages dataset metadata, on-chain anchors, immutability checks, and audit logs into JSON."""
+    clean_anchors = {
+        algo: {k: v for k, v in info.items() if k != "root_bytes"}
+        for algo, info in forensic_metrics["onchain_data"].items()
+    }
+    report = {
+        "report_type": "Forensic Log Integrity & Blockchain Verification Report",
+        "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "dataset_summary": {
+            "total_records": len(ing["records"]),
+            "target_column": ing["target_col"],
+            "columns": ing["csv_cols"],
+        },
+        "onchain_anchors": clean_anchors,
+        "blockchain_immutability_verification": immutability_rows,
+        "forensic_reliability_metrics": {
+            "tampering_localization_accuracy_pct": forensic_metrics["localization_acc"],
+            "exact_pinpoints": f"{forensic_metrics['exact_pinpoints']}/{forensic_metrics['total_trials']}",
+            "independent_db_free_verification_pct": forensic_metrics["standalone_rate"],
+            "standalone_verified_records": f"{forensic_metrics['standalone_verified']}/{forensic_metrics['total_records']}",
+            "temporal_and_submitter_attribution_pct": forensic_metrics["attribution_score"],
+            "merkle_proof_steps_log2_n": forensic_metrics["proof_depth"],
+        },
+        "audit_and_attack_history": attack_history,
+    }
+    return json.dumps(report, indent=2, ensure_ascii=False, default=str)
 
 # ==============================================================================
-# STREAMLIT UI & INTERACTIVE WORKFLOW
+# STREAMLIT APPLICATION UI
 # ==============================================================================
-st.title("🛡️ Blockchain-Based Log Integrity Verification System")
-st.markdown("End-to-end cryptographic pipeline comparing a **Centralized SHA-256 Baseline** against **Keccak-256** and **BLAKE3** Merkle trees anchored on an Ethereum smart contract.")
+st.title("🛡️ Blockchain Log Integrity Verification System")
+st.caption("Comparative Integrity Pipeline: Centralized SHA-256 Chain vs. EVM-Anchored Salted Merkle Trees (Keccak-256 & BLAKE3)")
 
-with st.spinner("Booting In-Memory Ethereum Virtual Machine (EVM) & Compiling Solidity Contract..."):
-    w3, contract, owner, attacker_account, deploy_gas = init_evm()
+w3, contract, owner, attacker, deploy_gas = init_evm()
 
 with st.sidebar:
-    st.header("⛓️ Local EVM & Crypto Engine")
-    st.success("Connected (`eth-tester`)")
-    st.code(f"Contract: {contract.address}\nOwner:    {owner[:10]}...\nAttacker: {attacker_account[:10]}...\nDeploy Gas: {deploy_gas:,}", language="text")
-    st.divider()
-    st.markdown("### Pipeline Progress")
-    if "dataset_name" in st.session_state:
-        st.write(f"📄 File: `{st.session_state['dataset_name']}`")
-    st.write("✅ Step 1: Ingested" if "ingested" in st.session_state else "⬜ Step 1: Pending Ingestion")
-    st.write("✅ Step 2: Anchored On-Chain" if "sealed" in st.session_state else "⬜ Step 2: Pending Anchor")
-    st.write(f"📜 Session Attacks: **{len(st.session_state['attack_history'])}**")
-    st.write(f"🌲 Step 4 Proof Runs: **{len(st.session_state['t4_proof_runs'])}**")
-    st.divider()
-    st.markdown("### Active Hash Pipelines")
-    st.markdown("- **SHA-256:** Centralized SQLite baseline chain\n- **Keccak-256:** 256-bit EVM-native sponge hash\n- **BLAKE3:** 256-bit parallel Merkle-tree hash")
+    st.header("⚙️ Environment & Contract")
+    st.code(f"Contract: {contract.address}\nOwner:    {owner}\nAttacker: {attacker}\nDeploy Gas: {deploy_gas:,}", language="text")
+    if "ing" in st.session_state:
+        st.success(f"Dataset loaded: {len(st.session_state['ing']['records'])} records")
+    if "sealed" in st.session_state:
+        st.success(f"On-chain batches: {len(st.session_state['sealed'])} anchored")
+    if "attack_history" in st.session_state:
+        st.info(f"Audit events logged: {len(st.session_state['attack_history'])}")
 
-render_browser_tabs()
-selected_step = STEP_LABELS[st.session_state["active_step_idx"]]
+tabs = st.tabs(STEP_LABELS)
 
-# ------------------------------------------------------------------------------
-# STEP 1: MODULE 1, 2 & 3 — INGESTION, BASELINE, ALL 3 HASHES & DOWNLOADS
-# ------------------------------------------------------------------------------
-if selected_step == STEP_LABELS[0]:
-    st.subheader("Step 1: Ingest Logs, Compute All 3 Hash Pipelines & Export Results")
-    col1, col2 = st.columns([2, 1])
-    with col1:
-        uploaded_file = st.file_uploader("Upload Structured Log CSV", type=["csv"])
-    with col2:
-        st.write("")
-        st.write("")
-        use_sample = st.button("Load Built-in Sample Logs (300 rows)", use_container_width=True)
+# ==============================================================================
+# STEP 1: INGESTION & HASHING
+# ==============================================================================
+with tabs[0]:
+    st.subheader("Step 1: Log Ingestion & Multi-Algorithm Cryptographic Hashing")
+    src_mode = st.radio(
+        "Select Log Source",
+        ["Generate Sample Security Logs", "Upload CSV File"],
+        horizontal=True
+    )
 
-    if uploaded_file is not None:
-        file_sig = f"upload:{uploaded_file.name}:{uploaded_file.size}"
-        if st.session_state.get("dataset_sig") != file_sig:
-            st.session_state["raw_df"] = pd.read_csv(uploaded_file)
-            st.session_state["dataset_sig"] = file_sig
-            st.session_state["dataset_name"] = uploaded_file.name
-            default_n = min(300, len(st.session_state["raw_df"]))
-            st.session_state["batch_slider"] = default_n
-            st.session_state["batch_text"] = str(default_n)
-    elif use_sample:
-        sample_data = [
-            {"LineId": str(i+1), "Date": "Dec", "Day": "10", "Time": f"06:55:{i%60:02d}",
-             "Component": "sshd", "Pid": str(24200 + i),
-             "Content": f"Failed password for invalid user admin from 192.168.1.{i%255} port {4000+i} ssh2"}
-            for i in range(300)
-        ]
-        st.session_state["raw_df"] = pd.DataFrame(sample_data)
-        st.session_state["dataset_sig"] = "sample:300"
-        st.session_state["dataset_name"] = "Built-in Sample Logs (300 rows)"
-        st.session_state["batch_slider"] = 300
-        st.session_state["batch_text"] = "300"
-
-    if "raw_df" in st.session_state:
-        raw_df = st.session_state["raw_df"]
-        total_rows = len(raw_df)
-        active_name = st.session_state.get("dataset_name", "Uploaded Dataset")
-
-        if total_rows == 0:
-            st.error("❌ The uploaded dataset is empty (0 rows). Please upload a valid CSV with at least 1 row.")
-        else:
-            st.info(f"📄 **Active Dataset in Memory:** `{active_name}` — **{total_rows:,}** total rows (valid ingestion range: **1** to **{total_rows:,}**).")
-
-            def on_slider_change():
-                st.session_state["batch_text"] = str(st.session_state["batch_slider"])
-
-            def on_text_change():
-                raw_txt = st.session_state["batch_text"].strip()
-                try:
-                    val = int(raw_txt)
-                    if 1 <= val <= total_rows:
-                        st.session_state["batch_slider"] = val
-                except ValueError:
-                    pass
-
-            if "batch_slider" not in st.session_state:
-                init_val = min(300, total_rows)
-                st.session_state["batch_slider"] = init_val
-                st.session_state["batch_text"] = str(init_val)
-            else:
-                st.session_state["batch_slider"] = max(1, min(int(st.session_state["batch_slider"]), total_rows))
-
-            ctrl_col1, ctrl_col2 = st.columns([3, 1])
-            with ctrl_col1:
-                if total_rows > 1:
-                    st.slider(
-                        f"Select Batch Size ($N$) via Slider (1 – {total_rows:,})",
-                        min_value=1,
-                        max_value=total_rows,
-                        key="batch_slider",
-                        on_change=on_slider_change
-                    )
-                else:
-                    st.info("Dataset has 1 row (`N = 1`).")
-                    st.session_state["batch_slider"] = 1
-                    st.session_state["batch_text"] = "1"
-
-            with ctrl_col2:
-                typed_input = st.text_input(
-                    f"Or Type Exact Rows (1 – {total_rows:,})",
-                    key="batch_text",
-                    on_change=on_text_change
-                )
-
-            valid_batch_size = None
-            validation_error = None
-            try:
-                parsed_n = int(typed_input.strip())
-                if parsed_n < 1:
-                    validation_error = f"❌ Invalid batch size (`{parsed_n}`): Number of rows must be **at least 1**."
-                elif parsed_n > total_rows:
-                    validation_error = f"❌ Invalid batch size (`{parsed_n:,}`): Exceeds maximum dataset size of **{total_rows:,}** rows."
-                else:
-                    valid_batch_size = parsed_n
-            except ValueError:
-                validation_error = f"❌ Invalid input (`{typed_input}`): Please enter a valid whole number between **1** and **{total_rows:,}**."
-
-            if validation_error:
-                st.error(validation_error)
-
-            if st.button(
-                "Ingest & Compute SHA-256, Keccak-256, and BLAKE3 Hashes",
-                type="primary",
-                disabled=(valid_batch_size is None)
-            ):
-                subset_df = raw_df.iloc[:valid_batch_size].copy()
-                sealed_ts = int(time.time())
-
-                df, records, csv_cols, sql_cols, target_col = ingest_dataframe(subset_df, seed=42)
-                raw_csv_bytes = len(subset_df.to_csv(index=False).encode("utf-8"))
-                raw_canonical_bytes = sum(
-                    len(sha256_canonical_payload(tuple(r[c] for c in csv_cols), csv_cols))
-                    for r in records
-                )
-
-                t_sha = time.perf_counter()
-                central_conn, central_anchor, sha_entry_hexes, sha_chain_hexes = setup_central_baseline(records, csv_cols, sql_cols)
-                sha_ms = (time.perf_counter() - t_sha) * 1000
-
-                t_k = time.perf_counter()
-                k_leaves = [hash_record(r, csv_cols, keccak256) for r in records]
-                k_tree = build_merkle_tree(k_leaves, keccak256)
-                k_root = k_tree[-1][0]
-                k_ms = (time.perf_counter() - t_k) * 1000
-
-                t_b = time.perf_counter()
-                b_leaves = [hash_record(r, csv_cols, blake3_256) for r in records]
-                b_tree = build_merkle_tree(b_leaves, blake3_256)
-                b_root = b_tree[-1][0]
-                b_ms = (time.perf_counter() - t_b) * 1000
-
-                k_meta = {
-                    "algorithm": "Keccak-256",
-                    "count": len(records),
-                    "merkle_root": k_root.hex(),
-                    "tree_height": len(k_tree) - 1,
-                    "salt_bytes": SALT_BYTES,
-                    "computed_at_unix": sealed_ts
-                }
-
-                b_meta = {
-                    "algorithm": "BLAKE3",
-                    "count": len(records),
-                    "merkle_root": b_root.hex(),
-                    "tree_height": len(b_tree) - 1,
-                    "salt_bytes": SALT_BYTES,
-                    "computed_at_unix": sealed_ts
-                }
-
-                ing_payload = {
-                    "df": df,
-                    "records": records,
-                    "csv_cols": csv_cols,
-                    "sql_cols": sql_cols,
-                    "target_col": target_col,
-                    "batch_size": valid_batch_size,
-                    "raw_csv_bytes": raw_csv_bytes,
-                    "raw_canonical_bytes": raw_canonical_bytes,
-                    "central_conn": central_conn,
-                    "central_anchor": central_anchor,
-                    "sha_entry_hexes": sha_entry_hexes,
-                    "sha_chain_hexes": sha_chain_hexes,
-                    "k_leaves": k_leaves,
-                    "k_tree": k_tree,
-                    "k_root": k_root,
-                    "k_meta": k_meta,
-                    "b_leaves": b_leaves,
-                    "b_tree": b_tree,
-                    "b_root": b_root,
-                    "b_meta": b_meta,
-                    "timings": {"sha_ms": sha_ms, "k_ms": k_ms, "b_ms": b_ms}
-                }
-                ing_payload["exports"] = build_export_bundles(ing_payload)
-                st.session_state["ingested"] = ing_payload
-                st.session_state.pop("sealed", None)
-                st.session_state.pop("t3_audit_result", None)
-                st.session_state.pop("t3_input_box", None)
-                st.session_state.pop("t5_suite", None)
-                st.session_state.pop("t5_bench", None)
-                st.session_state.pop("t5_sec", None)
-                st.session_state["t3_control_runs"] = []
-                st.session_state["t4_proof_runs"] = []
-                st.success(f"Ingested **{len(records):,}** of **{total_rows:,}** records and computed all 3 cryptographic digests & Merkle roots! Target column: **`{target_col}`**")
-
-    if "ingested" in st.session_state:
-        ing = st.session_state["ingested"]
-        t = ing["timings"]
-        exports = ing["exports"]
-
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Centralized SHA-256 DB Seal", f"{t['sha_ms']:.2f} ms")
-        c2.metric("Keccak-256 Leaves + Tree", f"{t['k_ms']:.2f} ms")
-        c3.metric("BLAKE3 Leaves + Tree", f"{t['b_ms']:.2f} ms", delta=f"{t['k_ms']/max(t['b_ms'], 1e-6):.1f}x faster vs Keccak")
-
-        preview_rows = []
-        for idx, r in enumerate(ing["records"][:10]):
-            preview_rows.append({
-                "Index": r["record_index"],
-                ing["target_col"]: r[ing["target_col"]],
-                "Salt (128-bit)": r["salt_hex"][:12] + "...",
-                "SHA-256 (Central)": "0x" + ing["sha_entry_hexes"][idx][:16] + "...",
-                "Keccak-256 (Leaf)": "0x" + ing["k_leaves"][idx].hex()[:16] + "...",
-                "BLAKE3 (Leaf)": "0x" + ing["b_leaves"][idx].hex()[:16] + "..."
-            })
-        st.dataframe(pd.DataFrame(preview_rows), use_container_width=True)
-
-        with st.expander("View Batch Metadata Comparison (SHA-256 vs. Keccak-256 vs. BLAKE3)", expanded=True):
-            m_col1, m_col2, m_col3 = st.columns(3)
-            with m_col1:
-                st.markdown("**🏢 Centralized SQLite (SHA-256)**")
-                st.json(ing["central_anchor"])
-            with m_col2:
-                st.markdown("**⛓️ Keccak-256 Merkle Metadata**")
-                st.json(ing["k_meta"])
-            with m_col3:
-                st.markdown("**⚡ BLAKE3 Merkle Metadata**")
-                st.json(ing["b_meta"])
-
-        st.markdown("### 📥 Export Cryptographic Output (Metadata + Plaintext + Hashed Digests)")
-        fmt_choice = st.radio(
-            "Select Preferred Export File Format:",
-            options=["JSON", "CSV"],
-            horizontal=True,
-            help="JSON preserves nested metadata + record objects; CSV outputs a flat spreadsheet table with original field names and metadata columns."
-        )
-        selected_bundle = exports[fmt_choice]
-        ext = selected_bundle["ext"]
-        mime = selected_bundle["mime"]
-
-        dl_col1, dl_col2, dl_col3, dl_col4 = st.columns(4)
-        with dl_col1:
-            st.download_button(
-                label=f"📦 Combined All 3 (.{ext})",
-                data=selected_bundle["combined"],
-                file_name=f"combined_hashes_N{ing['batch_size']}.{ext}",
-                mime=mime,
-                use_container_width=True
-            )
-        with dl_col2:
-            st.download_button(
-                label=f"🏢 SHA-256 Only (.{ext})",
-                data=selected_bundle["sha256"],
-                file_name=f"sha256_baseline_N{ing['batch_size']}.{ext}",
-                mime=mime,
-                use_container_width=True
-            )
-        with dl_col3:
-            st.download_button(
-                label=f"⛓️ Keccak-256 Only (.{ext})",
-                data=selected_bundle["keccak256"],
-                file_name=f"keccak256_output_N{ing['batch_size']}.{ext}",
-                mime=mime,
-                use_container_width=True
-            )
-        with dl_col4:
-            st.download_button(
-                label=f"⚡ BLAKE3 Only (.{ext})",
-                data=selected_bundle["blake3"],
-                file_name=f"blake3_output_N{ing['batch_size']}.{ext}",
-                mime=mime,
-                use_container_width=True
-            )
-
-        st.divider()
-        _, nav_col2 = st.columns([4, 1])
-        with nav_col2:
-            st.button("Next: Step 2 ➡️", type="primary", use_container_width=True, on_click=go_to_step, args=(1,))
-
-# ------------------------------------------------------------------------------
-# STEP 2: MODULE 4 — EVM SMART CONTRACT ANCHORING
-# ------------------------------------------------------------------------------
-elif selected_step == STEP_LABELS[1]:
-    st.subheader("Step 2: Anchor Keccak-256 & BLAKE3 Merkle Roots onto Ethereum Smart Contract")
-    if "ingested" not in st.session_state:
-        st.warning("⬅️ Please complete **Step 1 (Ingestion & Hashing)** first before anchoring on-chain.")
+    raw_df = None
+    if src_mode == "Upload CSV File":
+        uploaded = st.file_uploader("Upload CSV log dataset", type=["csv"])
+        if uploaded is not None:
+            raw_df = pd.read_csv(uploaded)
     else:
-        ing = st.session_state["ingested"]
-        if st.button("Anchor Both Merkle Roots to Blockchain (LogRegistry)", type="primary"):
-            records = ing["records"]
-            k_root = ing["k_root"]
-            b_root = ing["b_root"]
+        sample_n = st.slider("Number of sample log records", min_value=8, max_value=200, value=25, step=1)
+        raw_df = generate_sample_logs(sample_n)
 
-            if not records or k_root == b"\x00" * 32 or b_root == b"\x00" * 32:
-                st.error("❌ Cannot anchor an empty batch or zero Merkle root.")
-            else:
-                try:
-                    k_batch_id = get_next_available_batch_id(contract)
-                    t3 = time.perf_counter()
-                    tx_k = contract.functions.anchorRoot(k_batch_id, k_root, len(records)).transact({"from": owner})
-                    rec_k = w3.eth.wait_for_transaction_receipt(tx_k)
-                    k_anchor_ms = (time.perf_counter() - t3) * 1000
+    if raw_df is not None and not raw_df.empty:
+        seed_val = st.number_input("Deterministic Salt RNG Seed", min_value=1, max_value=99999, value=42)
+        if st.button("🚀 Ingest & Compute All 3 Cryptographic Structures", type="primary"):
+            t0 = time.perf_counter()
+            df_clean, records, csv_cols, sql_cols, target_col = ingest_dataframe(raw_df, seed=int(seed_val))
+            t_ingest = (time.perf_counter() - t0) * 1000
 
-                    b_batch_id = get_next_available_batch_id(contract)
-                    t4 = time.perf_counter()
-                    tx_b = contract.functions.anchorRoot(b_batch_id, b_root, len(records)).transact({"from": owner})
-                    rec_b = w3.eth.wait_for_transaction_receipt(tx_b)
-                    b_anchor_ms = (time.perf_counter() - t4) * 1000
+            t_sha0 = time.perf_counter()
+            conn, central_anchor, sha_entry_hexes, sha_chain_hexes = setup_central_baseline(records, csv_cols, sql_cols)
+            t_sha = (time.perf_counter() - t_sha0) * 1000
 
-                    st.session_state["sealed"] = {
-                        "keccak": {
-                            "batch_id": k_batch_id,
-                            "tree": ing["k_tree"],
-                            "root": k_root,
-                            "tx_hash": "0x" + rec_k.transactionHash.hex().removeprefix("0x"),
-                            "gas_used": rec_k.gasUsed,
-                            "anchor_ms": k_anchor_ms
-                        },
-                        "blake3": {
-                            "batch_id": b_batch_id,
-                            "tree": ing["b_tree"],
-                            "root": b_root,
-                            "tx_hash": "0x" + rec_b.transactionHash.hex().removeprefix("0x"),
-                            "gas_used": rec_b.gasUsed,
-                            "anchor_ms": b_anchor_ms
-                        }
-                    }
-                    st.success(f"Anchored **Keccak-256 (Batch #{k_batch_id})** and **BLAKE3 (Batch #{b_batch_id})** on-chain!")
-                except Exception as e:
-                    st.error(f"❌ Smart Contract Transaction Reverted: `{e}`")
+            t_k0 = time.perf_counter()
+            k_leaves = [hash_record(r, csv_cols, keccak256) for r in records]
+            k_tree = build_merkle_tree(k_leaves, keccak256)
+            t_k = (time.perf_counter() - t_k0) * 1000
+
+            t_b0 = time.perf_counter()
+            b_leaves = [hash_record(r, csv_cols, blake3_256) for r in records]
+            b_tree = build_merkle_tree(b_leaves, blake3_256)
+            t_b = (time.perf_counter() - t_b0) * 1000
+
+            now_unix = int(time.time())
+            ing_bundle = {
+                "df": df_clean,
+                "records": records,
+                "csv_cols": csv_cols,
+                "sql_cols": sql_cols,
+                "target_col": target_col,
+                "conn": conn,
+                "central_anchor": central_anchor,
+                "sha_entry_hexes": sha_entry_hexes,
+                "sha_chain_hexes": sha_chain_hexes,
+                "k_leaves": k_leaves,
+                "k_tree": k_tree,
+                "k_meta": {
+                    "algorithm": "Keccak-256 Salted Merkle Tree",
+                    "count": len(records),
+                    "merkle_root": k_tree[-1][0].hex(),
+                    "tree_height": len(k_tree),
+                    "computed_at_unix": now_unix,
+                },
+                "b_leaves": b_leaves,
+                "b_tree": b_tree,
+                "b_meta": {
+                    "algorithm": "BLAKE3 Salted Merkle Tree",
+                    "count": len(records),
+                    "merkle_root": b_tree[-1][0].hex(),
+                    "tree_height": len(b_tree),
+                    "computed_at_unix": now_unix,
+                },
+                "timings_ms": {
+                    "ingest": t_ingest,
+                    "sha256": t_sha,
+                    "keccak256": t_k,
+                    "blake3": t_b,
+                }
+            }
+            st.session_state["ing"] = ing_bundle
+            st.session_state.pop("sealed", None)
+            st.session_state["attack_history"] = []
+            st.success(f"Ingested {len(records)} records (Target column: `{target_col}`). Proceed to Step 2 to anchor roots on-chain.")
+
+    if "ing" in st.session_state:
+        ing = st.session_state["ing"]
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Records", len(ing["records"]))
+        c2.metric("SHA-256 Chain Time", f"{ing['timings_ms']['sha256']:.2f} ms")
+        c3.metric("Keccak-256 Tree Time", f"{ing['timings_ms']['keccak256']:.2f} ms")
+        c4.metric("BLAKE3 Tree Time", f"{ing['timings_ms']['blake3']:.2f} ms")
+
+        st.markdown("**Computed Roots & Chain Heads**")
+        roots_df = pd.DataFrame([
+            {"System": "Centralized SHA-256", "Root / Head Digest": ing["central_anchor"]["merkle_root"], "Leaves / Depth": f"{len(ing['records'])} records"},
+            {"System": "Keccak-256 Merkle", "Root / Head Digest": ing["k_meta"]["merkle_root"], "Leaves / Depth": f"Height {ing['k_meta']['tree_height']}"},
+            {"System": "BLAKE3 Merkle", "Root / Head Digest": ing["b_meta"]["merkle_root"], "Leaves / Depth": f"Height {ing['b_meta']['tree_height']}"},
+        ])
+        st.dataframe(roots_df, use_container_width=True, hide_index=True)
+
+        with st.expander("Preview Ingested Records & Export Digests"):
+            st.dataframe(ing["df"].head(20), use_container_width=True)
+            bundles = build_export_bundles(ing)
+            st.download_button(
+                "📥 Download Combined Hashed Dataset (JSON)",
+                data=bundles["JSON"]["combined"],
+                file_name="hashed_logs_combined.json",
+                mime="application/json"
+            )
+
+# ==============================================================================
+# STEP 2: EVM SMART CONTRACT ANCHORING
+# ==============================================================================
+with tabs[1]:
+    st.subheader("Step 2: Anchor Merkle Roots to Ethereum Smart Contract (`LogRegistry`)")
+    if "ing" not in st.session_state:
+        st.warning("Complete Step 1 first to ingest logs and compute Merkle roots.")
+    else:
+        ing = st.session_state["ing"]
+        if st.button("⛓️ Anchor Keccak-256 & BLAKE3 Merkle Roots On-Chain", type="primary"):
+            sealed = {}
+            n_recs = len(ing["records"])
+            tree_map = {"keccak": ("Keccak-256", ing["k_tree"][-1][0]), "blake3": ("BLAKE3", ing["b_tree"][-1][0])}
+
+            for key, (label, root_bytes) in tree_map.items():
+                batch_id = get_next_available_batch_id(contract)
+                t0 = time.perf_counter()
+                tx_hash = contract.functions.anchorRoot(batch_id, root_bytes, n_recs).transact({"from": owner})
+                receipt = w3.eth.wait_for_transaction_receipt(tx_hash)
+                anchor_ms = (time.perf_counter() - t0) * 1000
+                oc_root, oc_cnt, oc_ts, oc_sub = contract.functions.getBatch(batch_id).call()
+                sealed[key] = {
+                    "algorithm": label,
+                    "batch_id": batch_id,
+                    "merkle_root": bytes(oc_root).hex(),
+                    "record_count": oc_cnt,
+                    "timestamp": oc_ts,
+                    "submitter": oc_sub,
+                    "tx_hash": tx_hash.hex(),
+                    "gas_used": receipt.gasUsed,
+                    "anchor_ms": anchor_ms,
+                }
+            st.session_state["sealed"] = sealed
+            st.success("Both Merkle roots anchored to `LogRegistry` with immutable timestamp and submitter binding.")
 
         if "sealed" in st.session_state:
-            s = st.session_state["sealed"]
-            k = s["keccak"]
-            b = s["blake3"]
+            sealed = st.session_state["sealed"]
+            cols = st.columns(len(sealed))
+            for col, (key, info) in zip(cols, sealed.items()):
+                col.metric(
+                    f"{info['algorithm']} (Batch #{info['batch_id']})",
+                    f"{info['gas_used']:,} gas",
+                    f"{info['anchor_ms']:.2f} ms"
+                )
+            st.dataframe(pd.DataFrame(list(sealed.values())), use_container_width=True, hide_index=True)
 
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Keccak-256 Tx Latency", f"{k['anchor_ms']:.2f} ms")
-            m2.metric("BLAKE3 Tx Latency", f"{b['anchor_ms']:.2f} ms")
-            m3.metric("Keccak-256 Anchor Gas", f"{k['gas_used']:,}")
-            m4.metric("BLAKE3 Anchor Gas", f"{b['gas_used']:,}")
-
-            col_k, col_b = st.columns(2)
-            with col_k:
-                st.info(f"**⛓️ On-Chain Keccak-256 Anchor (Batch #{k['batch_id']})**")
-                onchain_k = contract.functions.getBatch(k["batch_id"]).call()
-                st.json({
-                    "algorithm": "Keccak-256",
-                    "batchId": k["batch_id"],
-                    "merkleRoot": "0x" + bytes(onchain_k[0]).hex(),
-                    "recordCount": onchain_k[1],
-                    "onChainTimestamp": onchain_k[2],
-                    "submitter": onchain_k[3],
-                    "gasUsed": k["gas_used"],
-                    "txHash": k["tx_hash"]
-                })
-            with col_b:
-                st.success(f"**⛓️ On-Chain BLAKE3 Anchor (Batch #{b['batch_id']})**")
-                onchain_b = contract.functions.getBatch(b["batch_id"]).call()
-                st.json({
-                    "algorithm": "BLAKE3",
-                    "batchId": b["batch_id"],
-                    "merkleRoot": "0x" + bytes(onchain_b[0]).hex(),
-                    "recordCount": onchain_b[1],
-                    "onChainTimestamp": onchain_b[2],
-                    "submitter": onchain_b[3],
-                    "gasUsed": b["gas_used"],
-                    "txHash": b["tx_hash"]
-                })
-
-    st.divider()
-    nav_col1, _, nav_col2 = st.columns([1, 3, 1])
-    with nav_col1:
-        st.button("⬅️ Back: Step 1", use_container_width=True, on_click=go_to_step, args=(0,))
-    with nav_col2:
-        st.button(
-            "Next: Step 3 ➡️",
-            type="primary",
-            use_container_width=True,
-            disabled=("sealed" not in st.session_state),
-            on_click=go_to_step,
-            args=(2,)
-        )
-
-# ------------------------------------------------------------------------------
-# STEP 3: INTERACTIVE TAMPERING SANDBOX, 3-SYSTEM AUDIT & HISTORY LOG
-# ------------------------------------------------------------------------------
-elif selected_step == STEP_LABELS[2]:
-    st.subheader("Step 3: Interactive Attack Simulation, Similarity & Integrity Audit")
-    if "sealed" not in st.session_state:
-        st.warning("⬅️ Please complete **Step 2 (EVM Anchoring)** first before running attack simulations.")
+# ==============================================================================
+# STEP 3: ATTACK SIMULATION & AUDIT
+# ==============================================================================
+with tabs[2]:
+    st.subheader("Step 3: Multi-Vector Tampering Simulation & Detection Audit")
+    if "ing" not in st.session_state or "sealed" not in st.session_state:
+        st.warning("Complete Steps 1 and 2 first.")
     else:
-        ing = st.session_state["ingested"]
-        s = st.session_state["sealed"]
-        records = ing["records"]
-        csv_cols = ing["csv_cols"]
-        sql_cols = ing["sql_cols"]
+        ing = st.session_state["ing"]
+        sealed = st.session_state["sealed"]
+        n_recs = len(ing["records"])
         target_col = ing["target_col"]
-        target_sql = sql_cols[csv_cols.index(target_col)]
-        n_records = len(records)
 
-        def sync_payload_from_controls():
-            idx = int(st.session_state["t3_target_idx"])
-            dtype = st.session_state["t3_sample_type"]
-            st.session_state["t3_input_box"] = get_record_field_value(ing, idx, dtype)
-
-        def pick_random_sample():
-            rand_idx = random.randint(0, n_records - 1)
-            st.session_state["t3_target_idx"] = rand_idx
-            dtype = st.session_state["t3_sample_type"]
-            st.session_state["t3_input_box"] = get_record_field_value(ing, rand_idx, dtype)
-
-        if "t3_target_idx" not in st.session_state or st.session_state["t3_target_idx"] >= n_records:
-            st.session_state["t3_target_idx"] = 0
-        if "t3_sample_type" not in st.session_state:
-            st.session_state["t3_sample_type"] = "Plaintext"
-        if "t3_input_box" not in st.session_state:
-            st.session_state["t3_input_box"] = get_record_field_value(ing, st.session_state["t3_target_idx"], st.session_state["t3_sample_type"])
-
-        st.markdown("#### 1️⃣ Inspect & Edit Record Payload (Targeted & Cross-System Attack Simulation)")
-        st.caption(
-            f"Select any row (`0` to `{n_records - 1}`) or click **Get Random Sample**. Editing **Plaintext** compromises all 3 systems; "
-            "editing a specific hash (**SHA-256**, **Keccak-256**, or **BLAKE3**) isolates the attack strictly to that target system while leaving the other two intact."
-        )
-
-        ctrl_c1, ctrl_c2, ctrl_c3 = st.columns([1.5, 2, 1.5])
-        with ctrl_c1:
-            target_idx = st.number_input(
-                f"Target Record Index (0–{n_records - 1})",
-                min_value=0,
-                max_value=n_records - 1,
-                key="t3_target_idx",
-                on_change=sync_payload_from_controls
-            )
-        with ctrl_c2:
-            sample_source_type = st.selectbox(
-                "Sample Data Type",
-                ["Plaintext", "SHA-256 Hash", "Keccak-256 Hash", "BLAKE3 Hash"],
-                key="t3_sample_type",
-                on_change=sync_payload_from_controls
-            )
-        with ctrl_c3:
-            st.write("")
-            st.write("")
-            st.button("🎲 Get Random Sample", use_container_width=True, on_click=pick_random_sample)
-
-        user_payload = st.text_area(
-            f"Input Text / Hash Payload (Target Field: `{target_col}` — Mode: `{sample_source_type}` — Row #{target_idx})",
-            key="t3_input_box",
-            height=100
-        )
-
-        if st.button("🚀 Submit Changes & Run 3-System Detection Audit", type="primary"):
-            original_val = get_record_field_value(ing, target_idx, sample_source_type)
-            closest_idx, sim_pct, closest_ref = find_closest_record(user_payload, ing, sample_source_type)
-
-            is_hash_mode = (sample_source_type != "Plaintext")
-            hash_algo_label = sample_source_type.replace(" Hash", "") if is_hash_mode else "Plaintext"
-
-            is_attack, is_reordering, auto_attack_type = classify_attack_comprehensive(
-                original_val=original_val,
-                user_payload=user_payload,
-                target_idx=target_idx,
-                closest_idx=closest_idx,
-                sim_pct=sim_pct,
-                closest_ref=closest_ref,
-                is_hash_mode=is_hash_mode,
-                hash_algo_label=hash_algo_label
+        col_a, col_b = st.columns(2)
+        with col_a:
+            target_idx = st.number_input("Target Record Index", min_value=0, max_value=n_recs - 1, value=0, step=1)
+        with col_b:
+            attack_mode = st.selectbox(
+                "Target Layer",
+                ["Plaintext", "SHA-256 Hash", "Keccak-256 Hash", "BLAKE3 Hash"]
             )
 
-            attack_targets_keccak = is_attack and (sample_source_type in ("Plaintext", "Keccak-256 Hash"))
-            attack_targets_blake3 = is_attack and (sample_source_type in ("Plaintext", "BLAKE3 Hash"))
+        orig_val = get_record_field_value(ing, int(target_idx), attack_mode)
+        st.text_input("Original Authentic Value", value=orig_val, disabled=True)
+        forged_payload = st.text_area("Simulated Payload (edit, delete, insert, or paste another record)", value=orig_val)
 
-            records_copy = [dict(r) for r in records]
-            sim_conn = sqlite3.connect(":memory:")
-            ing["central_conn"].backup(sim_conn)
-            sim_anchor = dict(ing["central_anchor"])
+        if st.button("🧪 Execute Verification Audit", type="primary"):
+            closest_idx, sim_pct, closest_ref = find_closest_record(forged_payload, ing, attack_mode)
+            is_hash_mode = attack_mode != "Plaintext"
+            is_tampered, is_reordered, attack_label = classify_attack_comprehensive(
+                orig_val, forged_payload, int(target_idx), closest_idx, sim_pct, closest_ref, is_hash_mode, attack_mode
+            )
 
-            if is_attack:
-                if sample_source_type == "Plaintext":
-                    if is_reordering:
-                        records_copy[target_idx], records_copy[closest_idx] = records_copy[closest_idx], records_copy[target_idx]
-                        if sim_pct < 100.0:
-                            records_copy[target_idx][target_col] = user_payload
-                        sim_conn.close()
-                        sim_conn, _, _, _ = setup_central_baseline(records_copy, csv_cols, sql_cols)
-                    else:
-                        records_copy[target_idx][target_col] = user_payload
-                        sim_conn.execute(f"UPDATE logs SET {target_sql}=? WHERE idx=?", (user_payload, target_idx))
-                        sim_conn.commit()
-                elif sample_source_type == "SHA-256 Hash":
-                    clean_forged = user_payload.strip().removeprefix("0x").removeprefix("0X")
-                    sim_conn.execute("UPDATE logs SET entry_hash=? WHERE idx=?", (clean_forged, target_idx))
-                    sim_conn.commit()
+            # Evaluate against Centralized SHA-256
+            test_conn = sqlite3.connect(":memory:")
+            ing["conn"].backup(test_conn)
+            if attack_mode == "Plaintext":
+                col_pos = ing["csv_cols"].index(target_col)
+                sql_col = ing["sql_cols"][col_pos]
+                test_conn.execute(f"UPDATE logs SET {sql_col} = ? WHERE idx = ?", (forged_payload, int(target_idx)))
+            elif attack_mode == "SHA-256 Hash":
+                test_conn.execute("UPDATE logs SET entry_hash = ? WHERE idx = ?", (forged_payload, int(target_idx)))
+            sha_res = verify_central(test_conn, ing["central_anchor"], ing["csv_cols"], ing["sql_cols"], mode="anchored")
+            test_conn.close()
 
-            high_similarity_alert = is_attack and (sim_pct >= 90.0)
+            # Evaluate against On-Chain Keccak-256 & BLAKE3
+            k_cand_leaves = list(ing["k_leaves"])
+            b_cand_leaves = list(ing["b_leaves"])
+            if attack_mode == "Plaintext":
+                mut_rec = dict(ing["records"][int(target_idx)])
+                mut_rec[target_col] = forged_payload
+                k_cand_leaves[int(target_idx)] = hash_record(mut_rec, ing["csv_cols"], keccak256)
+                b_cand_leaves[int(target_idx)] = hash_record(mut_rec, ing["csv_cols"], blake3_256)
+            elif attack_mode == "Keccak-256 Hash":
+                k_cand_leaves[int(target_idx)] = parse_forged_digest_bytes(forged_payload, keccak256)
+            elif attack_mode == "BLAKE3 Hash":
+                b_cand_leaves[int(target_idx)] = parse_forged_digest_bytes(forged_payload, blake3_256)
 
-            # Audit System 1: Centralized Baseline (SHA-256)
-            res_sha = verify_central(sim_conn, sim_anchor, csv_cols, sql_cols, mode="anchored")
-            sim_conn.close()
+            k_root_cand = build_merkle_tree(k_cand_leaves, keccak256)[-1][0]
+            b_root_cand = build_merkle_tree(b_cand_leaves, blake3_256)[-1][0]
+            oc_k_root = bytes(contract.functions.getBatch(sealed["keccak"]["batch_id"]).call()[0])
+            oc_b_root = bytes(contract.functions.getBatch(sealed["blake3"]["batch_id"]).call()[0])
 
-            # Audit System 2: Blockchain-1 (Keccak-256)
-            t_k = time.perf_counter()
-            onchain_k_root, onchain_k_count, _, _ = contract.functions.getBatch(s["keccak"]["batch_id"]).call()
-            cand_k_leaves = [hash_record(r, csv_cols, keccak256) for r in records_copy]
-            if attack_targets_keccak and sample_source_type == "Keccak-256 Hash" and target_idx < len(cand_k_leaves):
-                cand_k_leaves[target_idx] = parse_forged_digest_bytes(user_payload, keccak256)
-            cand_k_root = build_merkle_tree(cand_k_leaves, keccak256)[-1][0]
-            k_tampered = (cand_k_root != bytes(onchain_k_root)) or (len(records_copy) != onchain_k_count)
-            k_audit_ms = (time.perf_counter() - t_k) * 1000
+            k_tampered = (k_root_cand != oc_k_root)
+            b_tampered = (b_root_cand != oc_b_root)
 
-            # Audit System 3: Blockchain-2 (BLAKE3)
-            t_b = time.perf_counter()
-            onchain_b_root, onchain_b_count, _, _ = contract.functions.getBatch(s["blake3"]["batch_id"]).call()
-            cand_b_leaves = [hash_record(r, csv_cols, blake3_256) for r in records_copy]
-            if attack_targets_blake3 and sample_source_type == "BLAKE3 Hash" and target_idx < len(cand_b_leaves):
-                cand_b_leaves[target_idx] = parse_forged_digest_bytes(user_payload, blake3_256)
-            cand_b_root = build_merkle_tree(cand_b_leaves, blake3_256)[-1][0]
-            b_tampered = (cand_b_root != bytes(onchain_b_root)) or (len(records_copy) != onchain_b_count)
-            b_audit_ms = (time.perf_counter() - t_b) * 1000
-
-            audit_record = {
-                "is_attack": is_attack,
-                "attack_type": auto_attack_type,
-                "target_idx": target_idx,
-                "sample_type": sample_source_type,
-                "closest_idx": closest_idx,
-                "sim_pct": sim_pct,
-                "closest_ref": closest_ref,
-                "high_sim_alert": high_similarity_alert,
-                "sha": {
-                    "tampered": res_sha["tampered"],
-                    "reasons": res_sha["reasons"],
-                    "t_ms": res_sha["t_ms"],
-                    "orig_ref": ing["sha_entry_hexes"][target_idx]
-                },
-                "keccak": {
-                    "tampered": k_tampered,
-                    "onchain_root": "0x" + bytes(onchain_k_root).hex(),
-                    "cand_root": "0x" + cand_k_root.hex(),
-                    "t_ms": k_audit_ms
-                },
-                "blake3": {
-                    "tampered": b_tampered,
-                    "onchain_root": "0x" + bytes(onchain_b_root).hex(),
-                    "cand_root": "0x" + cand_b_root.hex(),
-                    "t_ms": b_audit_ms
-                }
+            event = {
+                "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                "target_index": int(target_idx),
+                "mode": attack_mode,
+                "ground_truth_tampered": is_tampered,
+                "attack_classification": attack_label,
+                "vector": vector_of(attack_label) if is_tampered else "Authentic",
+                "baseline_sha256_status": "TAMPERED" if sha_res["tampered"] else "VALID",
+                "blockchain1_keccak256_status": "TAMPERED" if k_tampered else "VALID",
+                "blockchain2_blake3_status": "TAMPERED" if b_tampered else "VALID",
+                "sha_false_positive": (not is_tampered) and sha_res["tampered"],
+                "keccak_false_positive": (not is_tampered) and k_tampered,
+                "blake3_false_positive": (not is_tampered) and b_tampered,
             }
-            st.session_state["t3_audit_result"] = audit_record
+            st.session_state.setdefault("attack_history", []).append(event)
 
-            if is_attack:
-                existing = st.session_state["attack_history"]
-                next_id = max((item.get("attack_id", 0) for item in existing), default=0) + 1
-                existing.append({
-                    "attack_id": next_id,
-                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "dataset": st.session_state.get("dataset_name", "Dataset"),
-                    "batch_size": n_records,
-                    "target_record_idx": target_idx,
-                    "data_mode": sample_source_type,
-                    "attack_type_detected": auto_attack_type,
-                    "closest_record_idx": closest_idx,
-                    "similarity_pct": round(sim_pct, 2),
-                    "high_sim_alert": high_similarity_alert,
-                    "baseline_sha256_status": "TAMPERED" if res_sha["tampered"] else "AUTHENTIC",
-                    "blockchain1_keccak256_status": "TAMPERED" if k_tampered else "AUTHENTIC",
-                    "blockchain2_blake3_status": "TAMPERED" if b_tampered else "AUTHENTIC",
-                    "sha256_latency_ms": round(res_sha["t_ms"], 2),
-                    "keccak256_latency_ms": round(k_audit_ms, 2),
-                    "blake3_latency_ms": round(b_audit_ms, 2),
-                    "original_payload": original_val,
-                    "tampered_payload": user_payload
-                })
+            if is_tampered:
+                st.error(f"🚨 {attack_label}")
             else:
-                st.session_state["t3_control_runs"].append({
-                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "target_record_idx": target_idx,
-                    "data_mode": sample_source_type,
-                    "sha_false_positive": res_sha["tampered"],
-                    "keccak_false_positive": k_tampered,
-                    "blake3_false_positive": b_tampered,
-                    "sha256_latency_ms": round(res_sha["t_ms"], 2),
-                    "keccak256_latency_ms": round(k_audit_ms, 2),
-                    "blake3_latency_ms": round(b_audit_ms, 2)
-                })
+                st.success("✅ Authentic Payload — All Integrity Checks Passed")
 
-        # ----------------------------------------------------------------------
-        # MIDDLE SECTION: THREE SEPARATE DETECTION REGIONS
-        # ----------------------------------------------------------------------
-        if "t3_audit_result" in st.session_state:
-            res = st.session_state["t3_audit_result"]
-            st.divider()
-            st.markdown("### 2️⃣ Detection & Similarity Audit Results (3 Independent Systems)")
+            r1, r2, r3 = st.columns(3)
+            r1.metric("Centralized SHA-256", event["baseline_sha256_status"])
+            r2.metric("On-Chain Keccak-256", event["blockchain1_keccak256_status"])
+            r3.metric("On-Chain BLAKE3", event["blockchain2_blake3_status"])
 
-            reg1, reg2, reg3 = st.columns(3)
+        if st.session_state.get("attack_history"):
+            st.markdown("**Audit Trail History**")
+            st.dataframe(pd.DataFrame(st.session_state["attack_history"]), use_container_width=True, hide_index=True)
 
-            # --- REGION 1: BASELINE (SHA-256) ---
-            with reg1:
-                with st.container(border=True):
-                    st.markdown("#### 🏢 Baseline (SHA-256)")
-                    if res["sha"]["tampered"]:
-                        st.error("🚨 **INTEGRITY VIOLATION DETECTED**")
-                        if res["high_sim_alert"]:
-                            st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Tampered input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
-                        else:
-                            st.info(f"ℹ️ Closest Match: Record **#{res['closest_idx']}** (**{res['sim_pct']:.2f}%** similarity)")
-                        st.markdown(f"- **Attack Type Detected:** `{res['attack_type']}`")
-                        st.markdown(f"- **Similar Record Index:** `#{res['closest_idx']}` (`{res['sim_pct']:.2f}%`)")
-                    else:
-                        st.success("✅ **AUTHENTIC (No Tampering)**")
-                        st.markdown("- **Attack Type Detected:** `Authentic (No Tampering)`")
-                        st.markdown(f"- **Similar Record Index:** `#{res['target_idx']}` (`100.00%`)")
-
-                    st.markdown(f"- **Audit Latency:** `{res['sha']['t_ms']:.2f} ms`")
-                    if res["sha"]["reasons"]:
-                        st.caption(f"SQL/Chain Flags: `{res['sha']['reasons']}`")
-                    st.text_input(
-                        "Matched Reference Sample",
-                        value=res["closest_ref"] if res["sha"]["tampered"] else res["sha"]["orig_ref"],
-                        disabled=True,
-                        key="ref_sha"
-                    )
-
-            # --- REGION 2: BLOCKCHAIN-1 (KECCAK-256) ---
-            with reg2:
-                with st.container(border=True):
-                    st.markdown("#### ⛓️ Blockchain-1 (Keccak-256)")
-                    if res["keccak"]["tampered"]:
-                        st.error("🚨 **ON-CHAIN ROOT MISMATCH**")
-                        if res["high_sim_alert"]:
-                            st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Tampered input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
-                        else:
-                            st.info(f"ℹ️ Closest Match: Record **#{res['closest_idx']}** (**{res['sim_pct']:.2f}%** similarity)")
-                        st.markdown(f"- **Attack Type Detected:** `{res['attack_type']}`")
-                        st.markdown(f"- **Similar Record Index:** `#{res['closest_idx']}` (`{res['sim_pct']:.2f}%`)")
-                    else:
-                        st.success("✅ **AUTHENTIC (Matches On-Chain Root)**")
-                        st.markdown("- **Attack Type Detected:** `Authentic (No Tampering)`")
-                        st.markdown(f"- **Similar Record Index:** `#{res['target_idx']}` (`100.00%`)")
-
-                    st.markdown(f"- **Audit Latency:** `{res['keccak']['t_ms']:.2f} ms`")
-                    st.code(f"On-Chain:  {res['keccak']['onchain_root'][:22]}...\nCandidate: {res['keccak']['cand_root'][:22]}...", language="text")
-
-            # --- REGION 3: BLOCKCHAIN-2 (BLAKE3) ---
-            with reg3:
-                with st.container(border=True):
-                    st.markdown("#### ⚡ Blockchain-2 (BLAKE3)")
-                    if res["blake3"]["tampered"]:
-                        st.error("🚨 **ON-CHAIN ROOT MISMATCH**")
-                        if res["high_sim_alert"]:
-                            st.error(f"⚠️ **ALERT: High Similarity Detected ({res['sim_pct']:.2f}% ≥ 90%)!** Tampered input closely mimics Record **#{res['closest_idx']}** ({res['sample_type']}).")
-                        else:
-                            st.info(f"ℹ️ Closest Match: Record **#{res['closest_idx']}** (**{res['sim_pct']:.2f}%** similarity)")
-                        st.markdown(f"- **Attack Type Detected:** `{res['attack_type']}`")
-                        st.markdown(f"- **Similar Record Index:** `#{res['closest_idx']}` (`{res['sim_pct']:.2f}%`)")
-                    else:
-                        st.success("✅ **AUTHENTIC (Matches On-Chain Root)**")
-                        st.markdown("- **Attack Type Detected:** `Authentic (No Tampering)`")
-                        st.markdown(f"- **Similar Record Index:** `#{res['target_idx']}` (`100.00%`)")
-
-                    st.markdown(f"- **Audit Latency:** `{res['blake3']['t_ms']:.2f} ms`")
-                    st.code(f"On-Chain:  {res['blake3']['onchain_root'][:22]}...\nCandidate: {res['blake3']['cand_root'][:22]}...", language="text")
-
-        # ----------------------------------------------------------------------
-        # BOTTOM SECTION: SESSION ATTACK AUDIT HISTORY LOG + MANUAL DOWNLOAD
-        # ----------------------------------------------------------------------
-        st.divider()
-        st.markdown("### 3️⃣ Attack Audit History Log (Forensic Reference)")
-        history = st.session_state["attack_history"]
-
-        if not history:
-            st.info("No attacks recorded yet. Modify, insert, delete, or reorder a record above and submit to log an attack event here.")
-        else:
-            high_sim_count = sum(1 for item in history if item.get("high_sim_alert"))
-            top_attack = Counter(item["attack_type_detected"].split(":")[0].split(" (")[0] for item in history).most_common(1)[0][0]
-
-            h_m1, h_m2, h_m3 = st.columns(3)
-            h_m1.metric("Total Recorded Attacks", f"{len(history)}")
-            h_m2.metric("High Similarity Alerts (≥ 90%)", f"{high_sim_count}")
-            h_m3.metric("Most Frequent Vector", top_attack)
-
-            history_table_rows = []
-            for item in reversed(history):
-                history_table_rows.append({
-                    "ID": f"#{item['attack_id']}",
-                    "Timestamp": item["timestamp"],
-                    "Dataset": item.get("dataset", "Dataset"),
-                    "Row #": item["target_record_idx"],
-                    "Mode": item["data_mode"],
-                    "Detected Attack Type": item["attack_type_detected"],
-                    "Closest Match": f"#{item['closest_record_idx']} ({item['similarity_pct']:.2f}%)",
-                    "≥90% Alert": "🚨 YES" if item.get("high_sim_alert") else "—",
-                    "SHA-256": f"🚨 {item['baseline_sha256_status']}" if item["baseline_sha256_status"] == "TAMPERED" else "✅ AUTHENTIC",
-                    "Keccak-256": f"🚨 {item['blockchain1_keccak256_status']}" if item["blockchain1_keccak256_status"] == "TAMPERED" else "✅ AUTHENTIC",
-                    "BLAKE3": f"🚨 {item['blockchain2_blake3_status']}" if item["blockchain2_blake3_status"] == "TAMPERED" else "✅ AUTHENTIC"
-                })
-
-            st.dataframe(pd.DataFrame(history_table_rows), use_container_width=True, hide_index=True)
-
-            with st.expander("🔍 Inspect Historical Attack Payloads (Original vs. Tampered)", expanded=False):
-                event_options = [
-                    f"#{item['attack_id']} | {item['timestamp']} | Row #{item['target_record_idx']} | {item['attack_type_detected']}"
-                    for item in reversed(history)
-                ]
-                selected_label = st.selectbox("Select Logged Attack Event to Inspect", event_options, key="t3_history_inspect")
-                selected_id = int(selected_label.split("|")[0].strip().removeprefix("#"))
-                selected_event = next(item for item in history if item["attack_id"] == selected_id)
-
-                p_col1, p_col2 = st.columns(2)
-                with p_col1:
-                    st.markdown(f"**Original Authentic Payload (`{selected_event['data_mode']}` — Row #{selected_event['target_record_idx']})**")
-                    st.code(selected_event["original_payload"], language="text")
-                with p_col2:
-                    st.markdown(f"**Tampered Submitted Payload (`{selected_event['similarity_pct']:.2f}%` similarity)**")
-                    st.code(selected_event["tampered_payload"], language="text")
-
-            hist_df = pd.DataFrame(history)
-            exp_c1, exp_c2, exp_c3 = st.columns([1.5, 1.5, 1])
-            with exp_c1:
-                st.download_button(
-                    label="📥 Download History to PC (.csv)",
-                    data=hist_df.to_csv(index=False),
-                    file_name=f"attack_audit_history_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
-                    mime="text/csv",
-                    use_container_width=True
-                )
-            with exp_c2:
-                st.download_button(
-                    label="📥 Download History to PC (.json)",
-                    data=json.dumps(history, indent=2, ensure_ascii=False),
-                    file_name=f"attack_audit_history_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
-                    mime="application/json",
-                    use_container_width=True
-                )
-            with exp_c3:
-                if st.button("🗑️ Clear History", use_container_width=True):
-                    st.session_state["attack_history"] = []
-                    st.rerun()
-
-        with st.expander("📤 Restore / Merge Saved Attack History File (.json)", expanded=False):
-            uploaded_hist = st.file_uploader("Upload a previously downloaded `attack_audit_history_*.json` file", type=["json"], key="hist_restore_uploader")
-            if uploaded_hist is not None:
-                if st.button("Merge Imported History into Session Log"):
-                    try:
-                        imported_items = json.loads(uploaded_hist.read().decode("utf-8"))
-                        if isinstance(imported_items, list):
-                            current_hist = st.session_state["attack_history"]
-                            next_id = max((item.get("attack_id", 0) for item in current_hist), default=0) + 1
-                            for entry in imported_items:
-                                if isinstance(entry, dict) and "attack_type_detected" in entry:
-                                    entry_copy = dict(entry)
-                                    entry_copy["attack_id"] = next_id
-                                    current_hist.append(entry_copy)
-                                    next_id += 1
-                            st.success(f"Merged {len(imported_items)} historical record(s) into the active session log!")
-                            st.rerun()
-                        else:
-                            st.error("❌ Invalid JSON structure: expected a list of attack records.")
-                    except Exception as e:
-                        st.error(f"❌ Failed to import JSON file: `{e}`")
-
-    st.divider()
-    nav_col1, _, nav_col2 = st.columns([1, 3, 1])
-    with nav_col1:
-        st.button("⬅️ Back: Step 2", use_container_width=True, on_click=go_to_step, args=(1,))
-    with nav_col2:
-        st.button(
-            "Next: Step 4 ➡️",
-            type="primary",
-            use_container_width=True,
-            disabled=("sealed" not in st.session_state),
-            on_click=go_to_step,
-            args=(3,)
-        )
-
-# ------------------------------------------------------------------------------
-# STEP 4: DUAL O(log N) MERKLE INCLUSION PROOFS
-# ------------------------------------------------------------------------------
-elif selected_step == STEP_LABELS[3]:
-    st.subheader("Step 4: Dual $O(\\log N)$ Single-Record Merkle Inclusion Proof")
-    st.write("Verify a single log record simultaneously against both the **Keccak-256** and **BLAKE3** on-chain Merkle roots.")
-
-    if "sealed" not in st.session_state:
-        st.warning("⬅️ Please complete **Step 2 (EVM Anchoring)** first before running inclusion proofs.")
+# ==============================================================================
+# STEP 4: DUAL O(log N) INCLUSION PROOF
+# ==============================================================================
+with tabs[3]:
+    st.subheader("Step 4: Independent O(log N) Merkle Inclusion Proof Verification")
+    if "ing" not in st.session_state or "sealed" not in st.session_state:
+        st.warning("Complete Steps 1 and 2 first.")
     else:
-        ing = st.session_state["ingested"]
-        s = st.session_state["sealed"]
-        records = ing["records"]
-        target_col = ing["target_col"]
+        ing = st.session_state["ing"]
+        sealed = st.session_state["sealed"]
+        n_recs = len(ing["records"])
+        proof_idx = st.number_input("Select Record Index to Prove", min_value=0, max_value=n_recs - 1, value=0, step=1)
+        tamper_test = st.checkbox("Simulate single-character tampering on this record during proof check", value=False)
 
-        leaf_idx = st.number_input("Select Record Index to Audit", min_value=0, max_value=len(records)-1, value=0)
-        record_to_check = dict(records[leaf_idx])
-        is_modified_in_t4 = False
+        rec = dict(ing["records"][int(proof_idx)])
+        if tamper_test:
+            orig_s = str(rec[ing["target_col"]])
+            rec[ing["target_col"]] = (chr((ord(orig_s[0]) + 1) % 126 or 33) + orig_s[1:]) if orig_s else "1"
 
-        edited_content = st.text_input(
-            f"Record #{leaf_idx} (`{target_col}`) — Edit text below to test tamper rejection:",
-            value=record_to_check[target_col]
-        )
-        if edited_content != record_to_check[target_col]:
-            is_modified_in_t4 = True
-        record_to_check[target_col] = edited_content
+        k_proof = generate_merkle_proof(ing["k_tree"], int(proof_idx))
+        b_proof = generate_merkle_proof(ing["b_tree"], int(proof_idx))
 
-        if st.button("Verify Dual Merkle Inclusion Proofs (Keccak-256 & BLAKE3)", type="primary"):
-            t_k = time.perf_counter()
-            onchain_k_root, _, _, _ = contract.functions.getBatch(s["keccak"]["batch_id"]).call()
-            k_leaf = hash_record(record_to_check, ing["csv_cols"], keccak256)
-            k_proof = generate_merkle_proof(s["keccak"]["tree"], leaf_idx)
-            k_valid = verify_merkle_proof(k_leaf, k_proof, bytes(onchain_k_root), keccak256)
-            k_ms = (time.perf_counter() - t_k) * 1000
+        oc_k_root = bytes(contract.functions.getBatch(sealed["keccak"]["batch_id"]).call()[0])
+        oc_b_root = bytes(contract.functions.getBatch(sealed["blake3"]["batch_id"]).call()[0])
 
-            t_b = time.perf_counter()
-            onchain_b_root, _, _, _ = contract.functions.getBatch(s["blake3"]["batch_id"]).call()
-            b_leaf = hash_record(record_to_check, ing["csv_cols"], blake3_256)
-            b_proof = generate_merkle_proof(s["blake3"]["tree"], leaf_idx)
-            b_valid = verify_merkle_proof(b_leaf, b_proof, bytes(onchain_b_root), blake3_256)
-            b_ms = (time.perf_counter() - t_b) * 1000
+        k_ok = verify_merkle_proof(hash_record(rec, ing["csv_cols"], keccak256), k_proof, oc_k_root, keccak256)
+        b_ok = verify_merkle_proof(hash_record(rec, ing["csv_cols"], blake3_256), b_proof, oc_b_root, blake3_256)
 
-            st.session_state["t4_proof_runs"].append({
-                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "leaf_idx": int(leaf_idx),
-                "is_tampered": is_modified_in_t4,
-                "k_steps": len(k_proof),
-                "b_steps": len(b_proof),
-                "k_ms": k_ms,
-                "b_ms": b_ms,
-                "k_valid": k_valid,
-                "b_valid": b_valid
+        p1, p2, p3 = st.columns(3)
+        p1.metric("Proof Path Length", f"{len(b_proof)} hashes", f"N = {n_recs} records (O(log N))")
+        p2.metric("Keccak-256 On-Chain Proof", "VERIFIED" if k_ok else "FAILED (TAMPERED)")
+        p3.metric("BLAKE3 On-Chain Proof", "VERIFIED" if b_ok else "FAILED (TAMPERED)")
+
+        with st.expander("View Cryptographic Proof Sibling Path (BLAKE3 & Keccak-256)"):
+            st.json({
+                "record_index": int(proof_idx),
+                "record_payload": rec,
+                "blake3_onchain_root": oc_b_root.hex(),
+                "blake3_proof": [{"direction": d, "sibling_hash": h} for d, h in b_proof],
+                "keccak256_onchain_root": oc_k_root.hex(),
+                "keccak256_proof": [{"direction": d, "sibling_hash": h} for d, h in k_proof],
             })
 
-            col1, col2 = st.columns(2)
-            with col1:
-                st.markdown("#### ⛓️ Keccak-256 Inclusion Proof")
-                if k_valid:
-                    st.success(f"✅ **AUTHENTIC** ({len(k_proof)} steps, {k_ms:.3f} ms)")
-                else:
-                    st.error("🚨 **TAMPERED** — Root mismatch!")
-                with st.expander("View Keccak-256 Audit Path"):
-                    st.json([{"step": i+1, "side": side, "hash": "0x" + h} for i, (side, h) in enumerate(k_proof)])
+# ==============================================================================
+# STEP 5: EVALUATION & COMPARISON (SECTIONS 4.10.1–4.10.7 & 4.11)
+# ==============================================================================
+with tabs[4]:
+    st.subheader("Step 5: Comprehensive System Evaluation & Security Comparison")
+    if "ing" not in st.session_state or "sealed" not in st.session_state:
+        st.warning("Complete Steps 1 and 2 first to run automated evaluation suites.")
+    else:
+        ing = st.session_state["ing"]
+        sealed = st.session_state["sealed"]
+        n_recs = len(ing["records"])
 
-            with col2:
-                st.markdown("#### ⚡ BLAKE3 Inclusion Proof")
-                if b_valid:
-                    st.success(f"✅ **AUTHENTIC** ({len(b_proof)} steps, {b_ms:.3f} ms)")
-                else:
-                    st.error("🚨 **TAMPERED** — Root mismatch!")
-                with st.expander("View BLAKE3 Audit Path"):
-                    st.json([{"step": i+1, "side": side, "hash": "0x" + h} for i, (side, h) in enumerate(b_proof)])
+        # --- 4.10.1 & 4.10.2: Detection Accuracy ---
+        st.markdown("### 4.10.1 & 4.10.2 Tampering Detection Accuracy (TP / TN / FP / FN)")
+        suite_trials = st.slider("Automated trials per attack vector", min_value=2, max_value=30, value=5, key="suite_trials")
+        suite_rows = run_tamper_suite(ing, contract, sealed, trials=suite_trials)
+        suite_df = pd.DataFrame(suite_rows)
 
-    st.divider()
-    nav_col1, _, nav_col2 = st.columns([1, 3, 1])
-    with nav_col1:
-        st.button("⬅️ Back: Step 3", use_container_width=True, on_click=go_to_step, args=(2,))
-    with nav_col2:
-        st.button(
-            "Next: Step 5 (Evaluation) ➡️",
-            type="primary",
+        acc_summary = []
+        for sys_name, _, _, _, flag_col, _ in SYSTEMS:
+            tp = int(((suite_df["truth"]) & (suite_df[flag_col])).sum())
+            tn = int(((~suite_df["truth"]) & (~suite_df[flag_col])).sum())
+            fp = int(((~suite_df["truth"]) & (suite_df[flag_col])).sum())
+            fn = int(((suite_df["truth"]) & (~suite_df[flag_col])).sum())
+            total = tp + tn + fp + fn
+            acc = (tp + tn) / total * 100.0 if total else 0.0
+            tpr = tp / (tp + fn) * 100.0 if (tp + fn) else 0.0
+            fpr = fp / (fp + tn) * 100.0 if (fp + tn) else 0.0
+            acc_summary.append({
+                "System": sys_name,
+                "TP": tp, "TN": tn, "FP": fp, "FN": fn,
+                "Detection Rate (TPR %)": f"{tpr:.1f}%",
+                "False Positive Rate (%)": f"{fpr:.1f}%",
+                "Overall Accuracy (%)": f"{acc:.1f}%",
+            })
+        st.dataframe(pd.DataFrame(acc_summary), use_container_width=True, hide_index=True)
+
+        # Per-vector detection breakdown
+        vec_rows = []
+        for sc in [s for s in suite_df["scenario"].unique() if not s.startswith("Authentic")]:
+            sub = suite_df[suite_df["scenario"] == sc]
+            vec_rows.append({
+                "Attack Vector": sc,
+                "Trials": len(sub),
+                "SHA-256 Detected": f"{sub['sha_flag'].mean() * 100:.1f}%",
+                "Keccak-256 Detected": f"{sub['k_flag'].mean() * 100:.1f}%",
+                "BLAKE3 Detected": f"{sub['b_flag'].mean() * 100:.1f}%",
+            })
+        st.dataframe(pd.DataFrame(vec_rows), use_container_width=True, hide_index=True)
+
+        # --- 4.10.3 to 4.10.5: Processing Overhead & Gas ---
+        st.divider()
+        st.markdown("### 4.10.3 – 4.10.5 Processing Overhead, Resource Footprint & Gas Cost")
+        bench_rows = run_scaling_benchmark(ing, contract, sealed, repeats=3, points=min(5, n_recs))
+        bench_df = pd.DataFrame(bench_rows)
+        latest = bench_rows[-1]
+
+        o1, o2, o3, o4 = st.columns(4)
+        o1.metric("BLAKE3 Tree Hash (Full N)", f"{latest['b_hash_ms']:.2f} ms", f"CPU: {latest['cpu_hash']:.1f}%" if latest["cpu_hash"] is not None else None)
+        o2.metric("Keccak-256 Tree Hash (Full N)", f"{latest['k_hash_ms']:.2f} ms")
+        o3.metric("End-to-End Verify (BLAKE3)", f"{latest['b_verify_ms']:.2f} ms", f"Mem: {latest['mem_verify_mb']:.2f} MB")
+        o4.metric("On-Chain Tuple Size", f"{sum(STORED_RECORD_FIELDS.values())} Bytes", f"Constant O(1) per batch")
+
+        st.dataframe(
+            bench_df[["N", "b_hash_ms", "k_hash_ms", "b_verify_ms", "k_verify_ms", "mem_hash_mb", "mem_verify_mb"]].round(3),
             use_container_width=True,
-            disabled=("sealed" not in st.session_state),
-            on_click=go_to_step,
-            args=(4,)
+            hide_index=True
         )
 
-# ------------------------------------------------------------------------------
-# STEP 5: EVALUATION (FYP SECTION 4.10) — FULLY DATA-DRIVEN
-# ------------------------------------------------------------------------------
-elif selected_step == STEP_LABELS[4]:
-    st.subheader("Step 5: Evaluation (FYP Section 4.10)")
-    if "ingested" not in st.session_state or "sealed" not in st.session_state:
-        st.warning("⬅️ Complete **Step 1** and **Step 2** first.")
-    else:
-        ing = st.session_state["ingested"]
-        s = st.session_state["sealed"]
-        history = st.session_state["attack_history"]
-        control_runs = st.session_state["t3_control_runs"]
-        t4_runs = st.session_state["t4_proof_runs"]
-        n_records = ing["batch_size"]
-        sig = f"{s['blake3']['batch_id']}-{s['keccak']['batch_id']}"
+        gas_parts = [
+            f"{info['algorithm']} (Batch #{info['batch_id']}): `{info['gas_used']:,}` gas"
+            for info in sealed.values()
+            if info.get("gas_used") is not None
+        ]
+        if gas_parts:
+            st.caption(f"⛽ **Smart Contract Anchoring Gas Overhead:** {' | '.join(gas_parts)}")
 
-        # ---------- Run controls ----------
-        with st.container(border=True):
-            rc1, rc2, rc3 = st.columns([1, 1, 1])
-            trials = rc1.slider("Trials per tamper type", 3, 50, 10)
-            repeats = rc2.slider("Timing repeats per size", 1, 5, 3)
-            rc3.write(""); rc3.write("")
-            if rc3.button("▶️ Run Evaluation Suite", type="primary", use_container_width=True):
-                with st.spinner("Running tamper tests and scaling benchmark..."):
-                    st.session_state["t5_suite"] = {"sig": sig, "rows": run_tamper_suite(ing, contract, s, trials)}
-                    st.session_state["t5_bench"] = {"sig": sig, "rows": run_scaling_benchmark(ing, contract, s, repeats)}
-            st.caption("Also uses your manual runs from Step 3 and Step 4. Results reset when you re-ingest and re-anchor.")
+        # --- 4.10.6: Blockchain Immutability Verification ---
+        st.divider()
+        st.markdown("### 4.10.6 Blockchain Immutability Verification (Automated On-Chain Tests)")
+        imm_results = run_immutability_tests(contract, owner, attacker, sealed, ing)
+        c1, c2, c3 = st.columns(3)
+        for col, row in zip((c1, c2, c3), imm_results):
+            col.metric(
+                label=row["Security Property"],
+                value=row["Status"],
+                delta="Enforced on-chain" if row["Status"] == "PASS" else "Check failed"
+            )
+        st.dataframe(pd.DataFrame(imm_results), use_container_width=True, hide_index=True)
 
-        suite = st.session_state.get("t5_suite")
-        suite_rows = suite["rows"] if suite and suite["sig"] == sig else []
-        bench = st.session_state.get("t5_bench")
-        bench_rows = bench["rows"] if bench and bench["sig"] == sig else []
+        # --- 4.10.7: Forensic Evidence Reliability ---
+        st.divider()
+        st.markdown("### 4.10.7 Forensic Evidence Reliability Metrics")
+        default_loc_trials = min(n_recs, max(1, math.ceil(n_recs * 0.2)))
+        loc_trials = st.slider(
+            "Tampering localization audit trials (records sampled from current dataset)",
+            min_value=1,
+            max_value=max(1, n_recs),
+            value=default_loc_trials,
+            key="forensic_loc_trials"
+        ) if n_recs > 1 else 1
 
-        # ---------- Collect events for 4.10.1 / 4.10.2 ----------
-        events = {name: [] for name, *_ in SYSTEMS}        # (truth_tampered, flagged)
-        vec_stats = {}                                     # (vector, system) -> [caught, total]
-        def add_vec(vec, system, caught):
-            d = vec_stats.setdefault((vec, system), [0, 0]); d[0] += int(caught); d[1] += 1
+        forensic = run_forensic_reliability_eval(ing, contract, sealed, trials=loc_trials)
+        attack_history = st.session_state.get("attack_history", [])
 
-        for name, h_key, modes, fp_key, flag_key, t4_key in SYSTEMS:
-            for h in history:
-                if h["data_mode"] in modes:
-                    caught = h[h_key] == "TAMPERED"
-                    events[name].append((True, caught)); add_vec(vector_of(h["attack_type_detected"]), name, caught)
-            for c in control_runs:
-                events[name].append((False, c[fp_key]))
-            if t4_key:
-                for r in t4_runs:
-                    flagged = not r[t4_key]
-                    events[name].append((r["is_tampered"], flagged))
-                    if r["is_tampered"]: add_vec("Edit", name, flagged)
-            for r in suite_rows:
-                events[name].append((r["truth"], r[flag_key]))
-                if r["truth"]: add_vec(r["scenario"], name, r[flag_key])
+        f1, f2, f3, f4 = st.columns(4)
+        f1.metric(
+            "Tampering Localization",
+            f"{forensic['localization_acc']:.1f}%",
+            f"{forensic['exact_pinpoints']}/{forensic['total_trials']} exact pinpoints"
+        )
+        f2.metric(
+            "Independent Verification",
+            f"{forensic['standalone_rate']:.1f}%",
+            f"{forensic['standalone_verified']}/{forensic['total_records']} DB-free proofs"
+        )
+        f3.metric(
+            "Temporal & Submitter Proof",
+            f"{forensic['attribution_score']:.0f}%",
+            f"O(log N) depth: {forensic['proof_depth']}"
+        )
+        f4.metric(
+            "Logged Audit Events",
+            f"{len(attack_history)}",
+            "Ready for export"
+        )
 
-        def confusion(evts):
-            tp = sum(1 for t, f in evts if t and f);      fn = sum(1 for t, f in evts if t and not f)
-            tn = sum(1 for t, f in evts if not t and not f); fp = sum(1 for t, f in evts if not t and f)
-            tot = tp + tn + fp + fn
-            return {"TP": tp, "TN": tn, "FP": fp, "FN": fn, "Total": tot,
-                    "Accuracy %": (tp + tn) / tot * 100 if tot else None,
-                    "Detection %": tp / (tp + fn) * 100 if (tp + fn) else None}
-        conf = {name: confusion(ev) for name, ev in events.items()}
-        last = bench_rows[-1] if bench_rows else None
+        anchor_lines = [
+            f"{algo_name} (Batch #{info['batch_id']}): {info['timestamp_iso']} by {info['submitter'][:10]}...{info['submitter'][-6:]}"
+            for algo_name, info in forensic["onchain_data"].items()
+        ]
 
-        # ---------- Headline metrics ----------
-        m1, m2, m3, m4, m5 = st.columns(5)
-        b = conf["BLAKE3"]
-        m1.metric("BLAKE3 Accuracy", f"{b['Accuracy %']:.1f}%" if b["Accuracy %"] is not None else "—", f"{b['Total']} tests")
-        m2.metric("BLAKE3 Detection Rate", f"{b['Detection %']:.1f}%" if b["Detection %"] is not None else "—")
-        m3.metric("Hash Time (full N)", f"{last['b_hash_ms']:.2f} ms" if last else "—")
-        m4.metric("Verification Time", f"{last['b_verify_ms']:.2f} ms" if last else "—")
-        stored_bytes = sum(STORED_RECORD_FIELDS.values())
-        raw_bytes = ing["raw_csv_bytes"]
-        srr = (raw_bytes - stored_bytes) / max(raw_bytes, 1) * 100
-        m5.metric("SRR", f"{srr:.2f}%", f"{raw_bytes:,} B → {stored_bytes} B")
-
-        # ---------- 4.10.1 ----------
-        st.markdown("### 4.10.1 Integrity Verification Accuracy")
-        acc_df = pd.DataFrame(conf).T[["TP", "TN", "FP", "FN", "Accuracy %", "Detection %"]]
-        st.dataframe(acc_df.style.format({"Accuracy %": "{:.2f}", "Detection %": "{:.2f}"}, na_rep="—"), use_container_width=True)
-        if acc_df["Accuracy %"].notna().any():
-            st.bar_chart(acc_df[["Accuracy %"]].dropna().astype(float), height=200)
-        st.caption("Accuracy = (TP+TN)/(TP+TN+FP+FN). Includes Step 3, Step 4 and suite runs.")
-
-        # ---------- 4.10.2 ----------
-        st.markdown("### 4.10.2 Tampering Detection Rate by Modification Vector")
-        if vec_stats:
-            rows, chart = [], {}
-            for vec in VECTORS:
-                if not any((vec, n) in vec_stats for n, *_ in SYSTEMS): continue
-                row, crow = {"Vector": vec}, {}
-                for name, *_ in SYSTEMS:
-                    cs = vec_stats.get((vec, name))
-                    row[name] = f"{cs[0]}/{cs[1]} ({cs[0] / cs[1] * 100:.0f}%)" if cs else "—"
-                    crow[name] = cs[0] / cs[1] * 100 if cs else float("nan")
-                rows.append(row); chart[vec] = crow
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-            st.bar_chart(pd.DataFrame(chart).T, height=240)
-        else:
-            st.info("Click **Run Evaluation Suite** or run attacks in Step 3.")
-
-        if bench_rows:
-            bdf = pd.DataFrame(bench_rows)
-            bdf.index = [f"N={n}" for n in bdf["N"]]
-
-            # ---------- 4.10.3 ----------
-            st.markdown("### 4.10.3 BLAKE3 Hash Generation Time")
-            st.line_chart(bdf[["b_hash_ms", "file_b_ms", "k_hash_ms"]].rename(columns={
-                "b_hash_ms": "BLAKE3 (per-record + tree)", "file_b_ms": "BLAKE3 (whole file)", "k_hash_ms": "Keccak-256 (ref)"}), height=240)
-
-            # ---------- 4.10.4 ----------
-            st.markdown("### 4.10.4 Integrity Verification Time")
-            st.bar_chart(bdf[["v_hash_ms", "v_query_ms", "v_cmp_ms"]].rename(columns={
-                "v_hash_ms": "1. Compute BLAKE3", "v_query_ms": "2. Query contract", "v_cmp_ms": "3. Compare"}), height=240)
-            st.caption("Stacked = total verification time per log size. Sizes below full N are timing-only (compared against the full-batch root).")
-
-            # ---------- 4.10.5 ----------
-            st.markdown("### 4.10.5 CPU and Memory Consumption")
-            cc1, cc2 = st.columns(2)
-            with cc1:
-                if psutil is None:
-                    st.info("Install `psutil` to show CPU usage.")
-                else:
-                    st.markdown("**CPU % (hashing vs verification)**")
-                    st.line_chart(bdf[["cpu_hash", "cpu_verify"]].rename(columns={"cpu_hash": "Hashing", "cpu_verify": "Verification"}), height=220)
-            with cc2:
-                st.markdown("**Peak memory MB (hashing vs verification)**")
-                st.line_chart(bdf[["mem_hash_mb", "mem_verify_mb"]].rename(columns={"mem_hash_mb": "Hashing", "mem_verify_mb": "Verification"}), height=220)
-            st.caption("CPU is process-wide (includes Streamlit); memory is peak Python allocation via tracemalloc.")
-        else:
-            st.info("Click **Run Evaluation Suite** to generate hash time, verification time and CPU/memory results (4.10.3 – 4.10.5).")
-            bdf = None
-
-        # ---------- 4.10.6 ----------
-        st.markdown("### 4.10.6 Storage Footprint Reduction Ratio (SRR)")
-        s1, s2 = st.columns([1, 1.2])
-        with s1:
-            st.dataframe(pd.DataFrame(
-                [{"Stored on-chain": k, "Bytes": v} for k, v in STORED_RECORD_FIELDS.items()]
-                + [{"Stored on-chain": "TOTAL", "Bytes": stored_bytes}]), use_container_width=True, hide_index=True)
-            st.caption("SRR = (Original − Stored) / Original × 100%")
-        with s2:
-            if bdf is not None:
-                srr_df = pd.DataFrame({"SRR %": ((bdf["raw_bytes"] - stored_bytes) / bdf["raw_bytes"] * 100).round(4)})
-                st.bar_chart(srr_df, height=220)
-            else:
-                st.metric("SRR at current N", f"{srr:.4f}%")
-
-        # ---------- 4.11 Security comparison ----------
-        st.markdown("### 4.11 Security Comparison")
-        hash_names = list(HASH_FUNCS.keys())
-        systems = [CENTRAL] + list(ANCHORED.keys())
-        bits_map = {nm: digest_bits(fn) for nm, fn in HASH_FUNCS.items()}
-
-        # A. Design properties: derived rows are computed, literature rows are editable
-        st.markdown("**A. Design properties**")
-        st.dataframe(pd.DataFrame([
-            {"Property": "Digest size (measured)", **{nm: f"{bits_map[nm]}-bit" for nm in hash_names}},
-            {"Property": "Generic collision bound (digest / 2)", **{nm: f"~{bits_map[nm] // 2}-bit" for nm in hash_names}},
-            {"Property": "Generic preimage bound (digest size)", **{nm: f"~{bits_map[nm]}-bit" for nm in hash_names}},
-        ]), use_container_width=True, hide_index=True)
-
-        prop_order = []
-        for prof in HASH_PROFILES.values():
-            for p in prof:
-                if p not in prop_order:
-                    prop_order.append(p)
-        lit_df = pd.DataFrame([
-            {"Property": p, **{nm: HASH_PROFILES.get(nm, {}).get(p, "") for nm in hash_names}} for p in prop_order
-        ])
-        lit_df = st.data_editor(lit_df, use_container_width=True, hide_index=True, num_rows="dynamic", key="t5_profile_editor")
-        st.caption("The three rows above are computed from the hash functions. The table below them is literature-based "
-                   "(NIST FIPS 180-4, FIPS 202, BLAKE3 spec) and editable: change a cell or add a row to match your report.")
-
-        # Controls
-        cA, cB, cC = st.columns(3)
-        sec_trials = cA.slider("Avalanche trials", 20, 1000, 200, key="t5_sec_trials")
-        insider_trials = cB.slider("Insider-attack trials", 3, 100, 20, key="t5_ins_trials")
-        edge_trials = cC.slider("Trials per edge case", 1, 20, 5, key="t5_edge_trials")
-        edge_pick = st.multiselect("Edge-case scenarios", list(EDGE_SCENARIOS.keys()),
-                                   default=list(EDGE_SCENARIOS.keys()), key="t5_edge_pick")
-        if st.button("🔐 Run Security Tests", type="primary", use_container_width=True, key="t5_run_sec"):
-            with st.spinner("Running avalanche, insider-attack and edge-case tests..."):
-                st.session_state["t5_sec"] = {
-                    "sig": sig,
-                    "avalanche": run_avalanche_test(ing, sec_trials),
-                    "speed": measure_hash_speed(ing),
-                    "insider": run_insider_attack(ing, contract, s, insider_trials),
-                    "edge": run_edge_cases(ing, contract, s, edge_pick, edge_trials),
-                }
-        sec = st.session_state.get("t5_sec")
-        sec = sec if sec and sec["sig"] == sig else None
-        sec_report = None
-
-        if sec is None:
-            st.info("Click **Run Security Tests** to measure avalanche effect, insider-attack detection and edge-case tampering on your data.")
-        else:
-            # B. Avalanche
-            st.markdown(f"**B. Avalanche effect** (1 flipped input bit → % of output bits changed; ideal ≈ {IDEAL_AVALANCHE_PCT:.0f}%)")
-            av_rows = []
-            for nm in hash_names:
-                v = sec["avalanche"][nm]
-                mean = sum(v) / len(v)
-                std = (sum((x - mean) ** 2 for x in v) / len(v)) ** 0.5
-                av_rows.append({"Hash": nm, "Mean %": mean, "Std Dev": std, "Min %": min(v), "Max %": max(v),
-                                f"Deviation from {IDEAL_AVALANCHE_PCT:.0f}%": abs(mean - IDEAL_AVALANCHE_PCT)})
-            av_df = pd.DataFrame(av_rows).set_index("Hash")
-            a1, a2 = st.columns([1.3, 1])
-            a1.dataframe(av_df.style.format("{:.2f}"), use_container_width=True)
-
-            pooled = [x / 100 * bits_map[nm] for nm in hash_names for x in sec["avalanche"][nm]]
-            width = max(1, round((max(pooled) - min(pooled)) / 15))   # bin width derived from the data
-            hist = pd.DataFrame({
-                nm: pd.Series([round(x / 100 * bits_map[nm] / width) * width for x in sec["avalanche"][nm]]).value_counts(normalize=True) * 100
-                for nm in hash_names
-            }).fillna(0).sort_index()
-            hist.index.name = "Output bits changed"
-            a2.line_chart(hist, height=200)
-            st.caption(f"Right: share of trials (%) per number of flipped output bits (bin width = {width} bits, derived from your results). "
-                       f"A good hash gives a bell curve centred at {IDEAL_AVALANCHE_PCT:.0f}% of the digest.")
-
-            # C. Raw speed
-            st.markdown("**C. Raw hashing cost** (same record payloads for all hashes)")
-            sp_df = pd.DataFrame(sec["speed"]).T.rename(columns={"us_per_hash": "µs / hash", "mb_per_s": "MB/s"})
-            s1c, s2c = st.columns([1.3, 1])
-            s1c.dataframe(sp_df.style.format("{:.2f}"), use_container_width=True)
-            s2c.bar_chart(sp_df[["MB/s"]], height=200)
-
-            # D. Insider attack
-            st.markdown("**D. Insider attack** (attacker edits a record and recomputes every centralized hash, chain, root and stored anchor)")
-            ins = sec["insider"]
-            ins_counts = {nm: sum(1 for r in ins if r[nm]) for nm in systems}
-            ins_df = pd.DataFrame([{
-                "System": nm,
-                "Detected": f"{ins_counts[nm]}/{len(ins)}",
-                "Detection %": ins_counts[nm] / len(ins) * 100 if ins else 0.0,
-            } for nm in systems]).set_index("System")
-            d1, d2 = st.columns([1.3, 1])
-            d1.dataframe(ins_df.style.format({"Detection %": "{:.1f}"}), use_container_width=True)
-            d2.bar_chart(ins_df[["Detection %"]], height=200)
-            if ins:
-                missed = [nm for nm in systems if ins_counts[nm] < len(ins)]
-                caught_all = [nm for nm in systems if ins_counts[nm] == len(ins)]
-                if missed and caught_all:
-                    st.success(f"Missed some insider attacks: {', '.join(missed)}. Caught all: {', '.join(caught_all)}.")
-                elif not missed:
-                    st.info("Every system caught every insider attack in this run.")
-                else:
-                    st.warning("No system caught every insider attack in this run.")
-
-            # E. Edge cases
-            st.markdown("**E. Edge-case tampering** (honest anchors; subtle changes)")
-            edge_df = pd.DataFrame(sec["edge"])
-            edge_rows = []
-            if not edge_df.empty:
-                grp = edge_df.groupby("scenario", sort=False)[systems].agg(["sum", "count"])
-                for sc_name in grp.index:
-                    row = {"Scenario": sc_name}
-                    for nm in systems:
-                        row[nm] = f"{int(grp.loc[sc_name, (nm, 'sum')])}/{int(grp.loc[sc_name, (nm, 'count')])}"
-                    edge_rows.append(row)
-                st.dataframe(pd.DataFrame(edge_rows), use_container_width=True, hide_index=True)
-            else:
-                st.info("No edge-case results (pick at least one scenario, and use 2+ records for swap/truncate).")
-
-            sec_report = {
-                "properties_literature": lit_df.to_dict(orient="records"),
-                "avalanche": {r["Hash"]: {k: round(v, 3) for k, v in r.items() if k != "Hash"} for r in av_rows},
-                "speed": sec["speed"],
-                "insider_detected": {nm: f"{ins_counts[nm]}/{len(ins)}" for nm in systems},
-                "edge_cases": edge_rows,
+        evidence_table = pd.DataFrame([
+            {
+                "Forensic Dimension": "Tampering Localization Accuracy",
+                "Measured Value": f"{forensic['localization_acc']:.1f}% ({forensic['exact_pinpoints']}/{forensic['total_trials']} sampled records)",
+                "Verification Basis": f"Per-record {forensic['proof_depth']}-step Merkle proof checked against on-chain root"
+            },
+            {
+                "Forensic Dimension": "Independent Verification (No DB)",
+                "Measured Value": f"{forensic['standalone_rate']:.1f}% ({forensic['standalone_verified']}/{forensic['total_records']} records)",
+                "Verification Basis": "Verified solely from record payload + salt + proof + contract getBatch()"
+            },
+            {
+                "Forensic Dimension": "Temporal & Submitter Evidence",
+                "Measured Value": " | ".join(anchor_lines),
+                "Verification Basis": "On-chain block.timestamp & msg.sender bound to batchId"
+            },
+            {
+                "Forensic Dimension": "Exportable Evidence Package",
+                "Measured Value": f"{len(attack_history)} audit events + {len(forensic['onchain_data'])} on-chain roots",
+                "Verification Basis": "Machine-readable JSON bundle with proofs, timestamps, and test logs"
             }
-
-        # ---------- Export ----------
-        st.markdown("### 📥 Export")
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        report = {
-            "generated_at": ts, "dataset": st.session_state.get("dataset_name"), "N": n_records,
-            "accuracy": {k: {kk: (None if vv is None else round(vv, 3)) for kk, vv in v.items()} for k, v in conf.items()},
-            "detection_by_vector": {f"{v}|{n}": f"{c}/{t}" for (v, n), (c, t) in vec_stats.items()},
-            "benchmark": bench_rows,
-            "srr": {"original_bytes": raw_bytes, "stored_bytes": stored_bytes, "srr_pct": round(srr, 4)},
-            "security_comparison": sec_report,
-        }
-        e1, e2 = st.columns(2)
-        e1.download_button("📦 Metrics (.json)", json.dumps(report, indent=2), f"evaluation_N{n_records}_{ts}.json", "application/json", use_container_width=True)
-        e2.download_button("📊 Benchmark (.csv)", pd.DataFrame(bench_rows).to_csv(index=False) if bench_rows else "", f"benchmark_N{n_records}_{ts}.csv", "text/csv", use_container_width=True, disabled=not bench_rows)
-
-    st.divider()
-    nav_col1, _, nav_col2 = st.columns([1, 3, 1])
-    with nav_col1:
-        st.button("⬅️ Back: Step 4", use_container_width=True, on_click=go_to_step, args=(3,))
-    with nav_col2:
-        st.button("🔄 Back to Step 1", use_container_width=True, on_click=go_to_step, args=(0,))
+        ])
+        st.dataframe(evidence_table, use_
