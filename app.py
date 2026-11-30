@@ -14,6 +14,10 @@ try:
 except ImportError:
     psutil = None
 
+# Initialize session state variables
+if "attack_history" not in st.session_state:
+    st.session_state.attack_history = []
+    
 # ==============================================================================
 # PAGE CONFIGURATION
 # ==============================================================================
