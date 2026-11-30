@@ -720,6 +720,107 @@ def run_scaling_benchmark(ing, contract, sealed, repeats=3, points=5):
         })
     return out
 
+# --- Security comparison helpers (Step 5, section 4.11) ---
+def sha256_bytes(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()
+
+HASH_FUNCS = {"SHA-256": sha256_bytes, "Keccak-256": keccak256, "BLAKE3": blake3_256}
+
+def bit_diff(a: bytes, b: bytes) -> int:
+    return bin(int.from_bytes(a, "big") ^ int.from_bytes(b, "big")).count("1")
+
+def run_avalanche_test(ing, trials, seed=11):
+    """Flip one random input bit; count how many of the 256 output bits change (ideal ~128 = 50%)."""
+    rng = random.Random(seed)
+    payloads = [canonical_record_payload(r, ing["csv_cols"]) for r in ing["records"]]
+    out = {name: [] for name in HASH_FUNCS}
+    for _ in range(trials):
+        p = bytearray(rng.choice(payloads))
+        bit = rng.randrange(len(p) * 8)
+        q = bytearray(p)
+        q[bit // 8] ^= 1 << (bit % 8)
+        for name, fn in HASH_FUNCS.items():
+            out[name].append(bit_diff(fn(bytes(p)), fn(bytes(q))) / 256 * 100)
+    return out
+
+def measure_hash_speed(ing, reps=3):
+    payloads = [canonical_record_payload(r, ing["csv_cols"]) for r in ing["records"]]
+    total_bytes = sum(len(p) for p in payloads)
+    out = {}
+    for name, fn in HASH_FUNCS.items():
+        best = float("inf")
+        for _ in range(reps):
+            t = time.perf_counter()
+            for p in payloads:
+                fn(p)
+            best = min(best, time.perf_counter() - t)
+        out[name] = {"us_per_hash": best / len(payloads) * 1e6,
+                     "mb_per_s": total_bytes / 1024 ** 2 / max(best, 1e-9)}
+    return out
+
+def run_insider_attack(ing, contract, sealed, trials, seed=21):
+    """Insider edits a record AND recomputes every centralized hash, chain, Merkle root and stored anchor."""
+    rng = random.Random(seed)
+    records, csv_cols, sql_cols, target_col = ing["records"], ing["csv_cols"], ing["sql_cols"], ing["target_col"]
+    on_b = contract.functions.getBatch(sealed["blake3"]["batch_id"]).call()
+    on_k = contract.functions.getBatch(sealed["keccak"]["batch_id"]).call()
+    rows = []
+    for _ in range(trials):
+        recs = mutate_records(records, target_col, "Edit", rng)
+        conn, forged_anchor, _, _ = setup_central_baseline(recs, csv_cols, sql_cols)
+        res = verify_central(conn, forged_anchor, csv_cols, sql_cols, mode="anchored")
+        conn.close()
+        b_root = build_merkle_tree([hash_record(r, csv_cols, blake3_256) for r in recs], blake3_256)[-1][0]
+        k_root = build_merkle_tree([hash_record(r, csv_cols, keccak256) for r in recs], keccak256)[-1][0]
+        rows.append({"SHA-256": res["tampered"],
+                     "Keccak-256": k_root != bytes(on_k[0]) or len(recs) != on_k[1],
+                     "BLAKE3": b_root != bytes(on_b[0]) or len(recs) != on_b[1]})
+    return rows
+
+def run_edge_cases(ing, contract, sealed, trials=5, seed=31):
+    rng = random.Random(seed)
+    records, csv_cols, target_col = ing["records"], ing["csv_cols"], ing["target_col"]
+    n = len(records)
+    on_b = contract.functions.getBatch(sealed["blake3"]["batch_id"]).call()
+    on_k = contract.functions.getBatch(sealed["keccak"]["batch_id"]).call()
+    anchor = ing["central_anchor"]
+    rows = []
+    for sc in ["Whitespace added", "Trailing newline", "Unicode lookalike", "Swap two records", "Truncate last record"]:
+        for _ in range(trials):
+            recs = [dict(r) for r in records]
+            if sc == "Whitespace added":
+                recs[rng.randrange(n)][target_col] += " "
+            elif sc == "Trailing newline":
+                recs[rng.randrange(n)][target_col] += "\n"
+            elif sc == "Unicode lookalike":
+                i = rng.randrange(n); txt = recs[i][target_col]
+                recs[i][target_col] = txt.replace("a", "\u0430", 1) if "a" in txt else txt + "\u200b"
+            elif sc == "Swap two records":
+                if n < 2: continue
+                i, j = rng.sample(range(n), 2); recs[i], recs[j] = recs[j], recs[i]
+            elif sc == "Truncate last record":
+                if n < 2: continue
+                recs = recs[:-1]
+            b_root = build_merkle_tree([hash_record(r, csv_cols, blake3_256) for r in recs], blake3_256)[-1][0]
+            k_root = build_merkle_tree([hash_record(r, csv_cols, keccak256) for r in recs], keccak256)[-1][0]
+            head, root, cnt = sha_candidate_state(recs, csv_cols)
+            rows.append({"scenario": sc,
+                         "SHA-256": head != anchor["head_hash"] or root != anchor["merkle_root"] or cnt != anchor["count"],
+                         "Keccak-256": k_root != bytes(on_k[0]) or len(recs) != on_k[1],
+                         "BLAKE3": b_root != bytes(on_b[0]) or len(recs) != on_b[1]})
+    return rows
+
+SECURITY_REFERENCE = [
+    {"Property": "Construction", "SHA-256": "Merkle–Damgård", "Keccak-256": "Sponge", "BLAKE3": "Merkle tree + ChaCha-based compression"},
+    {"Property": "Collision resistance (generic)", "SHA-256": "~128-bit", "Keccak-256": "~128-bit", "BLAKE3": "~128-bit"},
+    {"Property": "Preimage resistance (generic)", "SHA-256": "~256-bit", "Keccak-256": "~256-bit", "BLAKE3": "~256-bit"},
+    {"Property": "Length-extension attack", "SHA-256": "Vulnerable", "Keccak-256": "Immune", "BLAKE3": "Immune"},
+    {"Property": "Standardization", "SHA-256": "NIST FIPS 180-4", "Keccak-256": "Ethereum variant (SHA-3 uses different padding, FIPS 202)", "BLAKE3": "Not NIST-standardized"},
+    {"Property": "Cryptanalysis maturity", "SHA-256": "Very long (2001)", "Keccak-256": "Long (SHA-3 competition winner)", "BLAKE3": "Short (2020)"},
+    {"Property": "Security margin", "SHA-256": "Large", "Keccak-256": "Very large", "BLAKE3": "Smaller (fewer rounds, built for speed)"},
+    {"Property": "Native EVM verification", "SHA-256": "Precompile", "Keccak-256": "Native opcode", "BLAKE3": "None (off-chain only)"},
+]
+
 # ==============================================================================
 # NAVIGATION & SESSION STATE INITIALIZATION
 # ==============================================================================
@@ -1011,6 +1112,7 @@ if selected_step == STEP_LABELS[0]:
                 st.session_state.pop("t3_input_box", None)
                 st.session_state.pop("t5_suite", None)
                 st.session_state.pop("t5_bench", None)
+                st.session_state.pop("t5_sec", None)
                 st.session_state["t3_control_runs"] = []
                 st.session_state["t4_proof_runs"] = []
                 st.success(f"Ingested **{len(records):,}** of **{total_rows:,}** records and computed all 3 cryptographic digests & Merkle roots! Target column: **`{target_col}`**")
@@ -1832,6 +1934,93 @@ elif selected_step == STEP_LABELS[4]:
             else:
                 st.metric("SRR at current N", f"{srr:.4f}%")
 
+        # ---------- 4.11 Security comparison ----------
+        st.markdown("### 4.11 Security Comparison (SHA-256 vs Keccak-256 vs BLAKE3)")
+        st.markdown("**A. Design properties** (reference values from the published specifications)")
+        st.dataframe(pd.DataFrame(SECURITY_REFERENCE), use_container_width=True, hide_index=True)
+        st.caption("Sources: NIST FIPS 180-4 (SHA-2), NIST FIPS 202 (SHA-3/Keccak), BLAKE3 specification. Verify against current cryptanalysis before citing.")
+
+        sc1, sc2 = st.columns([2, 1])
+        sec_trials = sc1.slider("Security test trials", 20, 500, 100, key="t5_sec_trials")
+        sc2.write(""); sc2.write("")
+        if sc2.button("🔐 Run Security Tests", use_container_width=True, key="t5_run_sec"):
+            with st.spinner("Running avalanche, insider-attack and edge-case tests..."):
+                st.session_state["t5_sec"] = {
+                    "sig": sig,
+                    "avalanche": run_avalanche_test(ing, sec_trials),
+                    "speed": measure_hash_speed(ing),
+                    "insider": run_insider_attack(ing, contract, s, min(sec_trials, 30)),
+                    "edge": run_edge_cases(ing, contract, s),
+                }
+        sec = st.session_state.get("t5_sec")
+        sec = sec if sec and sec["sig"] == sig else None
+        sec_report = None
+
+        if sec is None:
+            st.info("Click **Run Security Tests** to measure avalanche effect, insider-attack detection and edge-case tampering on your data.")
+        else:
+            names = list(HASH_FUNCS.keys())
+
+            # B. Avalanche
+            st.markdown("**B. Avalanche effect** (1 flipped input bit → % of 256 output bits changed; ideal ≈ 50%)")
+            av_rows = []
+            for nm in names:
+                v = sec["avalanche"][nm]
+                mean = sum(v) / len(v)
+                std = (sum((x - mean) ** 2 for x in v) / len(v)) ** 0.5
+                av_rows.append({"Hash": nm, "Mean %": mean, "Std Dev": std, "Min %": min(v), "Max %": max(v), "Deviation from 50%": abs(mean - 50)})
+            av_df = pd.DataFrame(av_rows).set_index("Hash")
+            a1, a2 = st.columns([1.3, 1])
+            a1.dataframe(av_df.style.format("{:.2f}"), use_container_width=True)
+            a2.bar_chart(av_df[["Mean %"]], height=200)
+
+            # C. Raw speed
+            st.markdown("**C. Raw hashing cost** (same record payloads for all three)")
+            sp_df = pd.DataFrame(sec["speed"]).T.rename(columns={"us_per_hash": "µs / hash", "mb_per_s": "MB/s"})
+            s1c, s2c = st.columns([1.3, 1])
+            s1c.dataframe(sp_df.style.format("{:.2f}"), use_container_width=True)
+            s2c.bar_chart(sp_df[["MB/s"]], height=200)
+
+            # D. Insider attack
+            st.markdown("**D. Insider attack** (attacker edits a record and recomputes every centralized hash, chain, root and stored anchor)")
+            ins = sec["insider"]
+            ins_counts = {nm: sum(1 for r in ins if r[nm]) for nm in names}
+            ins_df = pd.DataFrame([{
+                "System": nm,
+                "Detected": f"{ins_counts[nm]}/{len(ins)}",
+                "Detection %": ins_counts[nm] / len(ins) * 100 if ins else 0.0,
+            } for nm in names]).set_index("System")
+            d1, d2 = st.columns([1.3, 1])
+            d1.dataframe(ins_df.style.format({"Detection %": "{:.1f}"}), use_container_width=True)
+            d2.bar_chart(ins_df[["Detection %"]], height=200)
+            if ins:
+                if ins_counts["SHA-256"] < len(ins) and ins_counts["BLAKE3"] == len(ins) and ins_counts["Keccak-256"] == len(ins):
+                    st.success(f"The centralized SHA-256 system missed {len(ins) - ins_counts['SHA-256']}/{len(ins)} insider attacks because the attacker could rewrite its hashes and anchor. Both on-chain roots caught all of them.")
+                else:
+                    st.info("Compare the detection rates above to see which systems resisted the insider attack.")
+
+            # E. Edge cases
+            st.markdown("**E. Edge-case tampering** (honest anchors; subtle changes)")
+            edge_df = pd.DataFrame(sec["edge"])
+            if not edge_df.empty:
+                grp = edge_df.groupby("scenario", sort=False)[names].agg(["sum", "count"])
+                edge_rows = []
+                for sc_name in grp.index:
+                    row = {"Scenario": sc_name}
+                    for nm in names:
+                        row[nm] = f"{int(grp.loc[sc_name, (nm, 'sum')])}/{int(grp.loc[sc_name, (nm, 'count')])}"
+                    edge_rows.append(row)
+                st.dataframe(pd.DataFrame(edge_rows), use_container_width=True, hide_index=True)
+            else:
+                st.info("Edge cases need at least 2 records.")
+
+            sec_report = {
+                "avalanche": {r["Hash"]: {k: round(v, 3) for k, v in r.items() if k != "Hash"} for r in av_rows},
+                "speed": sec["speed"],
+                "insider_detected": {nm: f"{ins_counts[nm]}/{len(ins)}" for nm in names},
+                "edge_cases": edge_rows if not edge_df.empty else [],
+            }
+
         # ---------- Export ----------
         st.markdown("### 📥 Export")
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1841,6 +2030,7 @@ elif selected_step == STEP_LABELS[4]:
             "detection_by_vector": {f"{v}|{n}": f"{c}/{t}" for (v, n), (c, t) in vec_stats.items()},
             "benchmark": bench_rows,
             "srr": {"original_bytes": raw_bytes, "stored_bytes": stored_bytes, "srr_pct": round(srr, 4)},
+            "security_comparison": sec_report,
         }
         e1, e2 = st.columns(2)
         e1.download_button("📦 Metrics (.json)", json.dumps(report, indent=2), f"evaluation_N{n_records}_{ts}.json", "application/json", use_container_width=True)
