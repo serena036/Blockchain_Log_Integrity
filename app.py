@@ -724,102 +724,130 @@ def run_scaling_benchmark(ing, contract, sealed, repeats=3, points=5):
 def sha256_bytes(data: bytes) -> bytes:
     return hashlib.sha256(data).digest()
 
+# Registries: add an entry here and every security test, table and chart picks it up automatically.
 HASH_FUNCS = {"SHA-256": sha256_bytes, "Keccak-256": keccak256, "BLAKE3": blake3_256}
+ANCHORED = {"Keccak-256": "keccak", "BLAKE3": "blake3"}   # hash name -> key inside st.session_state["sealed"]
+CENTRAL = "SHA-256"                                        # centralized baseline system
+IDEAL_AVALANCHE_PCT = 50.0                                 # mathematical ideal, not a tuned value
+
+# Literature-based properties (cannot be measured by code). Editable in the UI.
+HASH_PROFILES = {
+    "SHA-256": {"Construction": "Merkle–Damgård", "Length-extension attack": "Vulnerable",
+                "Standardization": "NIST FIPS 180-4", "Cryptanalysis maturity": "Very long (2001)",
+                "Security margin": "Large", "Native EVM verification": "Precompile"},
+    "Keccak-256": {"Construction": "Sponge", "Length-extension attack": "Immune",
+                   "Standardization": "Ethereum variant (SHA-3 uses different padding, FIPS 202)",
+                   "Cryptanalysis maturity": "Long (SHA-3 competition winner)",
+                   "Security margin": "Very large", "Native EVM verification": "Native opcode"},
+    "BLAKE3": {"Construction": "Merkle tree + ChaCha-based compression", "Length-extension attack": "Immune",
+               "Standardization": "Not NIST-standardized", "Cryptanalysis maturity": "Short (2020)",
+               "Security margin": "Smaller (fewer rounds, built for speed)", "Native EVM verification": "None (off-chain only)"},
+}
+
+def digest_bits(fn) -> int:
+    return len(fn(b"")) * 8
 
 def bit_diff(a: bytes, b: bytes) -> int:
     return bin(int.from_bytes(a, "big") ^ int.from_bytes(b, "big")).count("1")
 
+def merkle_root_for(recs, csv_cols, fn) -> bytes:
+    return build_merkle_tree([hash_record(r, csv_cols, fn) for r in recs], fn)[-1][0]
+
+def fetch_onchain(contract, sealed):
+    out = {}
+    for name, key in ANCHORED.items():
+        oc = contract.functions.getBatch(sealed[key]["batch_id"]).call()
+        out[name] = (bytes(oc[0]), oc[1])
+    return out
+
+def detect_against_chain(recs, csv_cols, onchain):
+    return {name: merkle_root_for(recs, csv_cols, HASH_FUNCS[name]) != root or len(recs) != cnt
+            for name, (root, cnt) in onchain.items()}
+
 def run_avalanche_test(ing, trials, seed=11):
-    """Flip one random input bit; count how many of the 256 output bits change (ideal ~128 = 50%)."""
+    """Flip one random input bit; record % of output bits that change."""
     rng = random.Random(seed)
     payloads = [canonical_record_payload(r, ing["csv_cols"]) for r in ing["records"]]
-    out = {name: [] for name in HASH_FUNCS}
+    bits = {nm: digest_bits(fn) for nm, fn in HASH_FUNCS.items()}
+    out = {nm: [] for nm in HASH_FUNCS}
     for _ in range(trials):
         p = bytearray(rng.choice(payloads))
         bit = rng.randrange(len(p) * 8)
         q = bytearray(p)
         q[bit // 8] ^= 1 << (bit % 8)
-        for name, fn in HASH_FUNCS.items():
-            out[name].append(bit_diff(fn(bytes(p)), fn(bytes(q))) / 256 * 100)
+        for nm, fn in HASH_FUNCS.items():
+            out[nm].append(bit_diff(fn(bytes(p)), fn(bytes(q))) / bits[nm] * 100)
     return out
 
 def measure_hash_speed(ing, reps=3):
     payloads = [canonical_record_payload(r, ing["csv_cols"]) for r in ing["records"]]
     total_bytes = sum(len(p) for p in payloads)
     out = {}
-    for name, fn in HASH_FUNCS.items():
+    for nm, fn in HASH_FUNCS.items():
         best = float("inf")
         for _ in range(reps):
             t = time.perf_counter()
             for p in payloads:
                 fn(p)
             best = min(best, time.perf_counter() - t)
-        out[name] = {"us_per_hash": best / len(payloads) * 1e6,
-                     "mb_per_s": total_bytes / 1024 ** 2 / max(best, 1e-9)}
+        out[nm] = {"us_per_hash": best / len(payloads) * 1e6,
+                   "mb_per_s": total_bytes / 1024 ** 2 / max(best, 1e-9)}
     return out
 
 def run_insider_attack(ing, contract, sealed, trials, seed=21):
     """Insider edits a record AND recomputes every centralized hash, chain, Merkle root and stored anchor."""
     rng = random.Random(seed)
     records, csv_cols, sql_cols, target_col = ing["records"], ing["csv_cols"], ing["sql_cols"], ing["target_col"]
-    on_b = contract.functions.getBatch(sealed["blake3"]["batch_id"]).call()
-    on_k = contract.functions.getBatch(sealed["keccak"]["batch_id"]).call()
+    onchain = fetch_onchain(contract, sealed)
     rows = []
     for _ in range(trials):
         recs = mutate_records(records, target_col, "Edit", rng)
         conn, forged_anchor, _, _ = setup_central_baseline(recs, csv_cols, sql_cols)
         res = verify_central(conn, forged_anchor, csv_cols, sql_cols, mode="anchored")
         conn.close()
-        b_root = build_merkle_tree([hash_record(r, csv_cols, blake3_256) for r in recs], blake3_256)[-1][0]
-        k_root = build_merkle_tree([hash_record(r, csv_cols, keccak256) for r in recs], keccak256)[-1][0]
-        rows.append({"SHA-256": res["tampered"],
-                     "Keccak-256": k_root != bytes(on_k[0]) or len(recs) != on_k[1],
-                     "BLAKE3": b_root != bytes(on_b[0]) or len(recs) != on_b[1]})
+        rows.append({CENTRAL: res["tampered"], **detect_against_chain(recs, csv_cols, onchain)})
     return rows
 
-def run_edge_cases(ing, contract, sealed, trials=5, seed=31):
+# Edge-case registry: add a function here and it appears in the UI. Return None if not applicable.
+def _edge_whitespace(recs, col, rng):
+    recs[rng.randrange(len(recs))][col] += " "; return recs
+
+def _edge_newline(recs, col, rng):
+    recs[rng.randrange(len(recs))][col] += "\n"; return recs
+
+def _edge_unicode(recs, col, rng):
+    i = rng.randrange(len(recs)); txt = recs[i][col]
+    recs[i][col] = txt.replace("a", "\u0430", 1) if "a" in txt else txt + "\u200b"; return recs
+
+def _edge_swap(recs, col, rng):
+    if len(recs) < 2: return None
+    i, j = rng.sample(range(len(recs)), 2); recs[i], recs[j] = recs[j], recs[i]; return recs
+
+def _edge_truncate(recs, col, rng):
+    return recs[:-1] if len(recs) >= 2 else None
+
+EDGE_SCENARIOS = {
+    "Whitespace added": _edge_whitespace,
+    "Trailing newline": _edge_newline,
+    "Unicode lookalike": _edge_unicode,
+    "Swap two records": _edge_swap,
+    "Truncate last record": _edge_truncate,
+}
+
+def run_edge_cases(ing, contract, sealed, scenarios, trials, seed=31):
     rng = random.Random(seed)
     records, csv_cols, target_col = ing["records"], ing["csv_cols"], ing["target_col"]
-    n = len(records)
-    on_b = contract.functions.getBatch(sealed["blake3"]["batch_id"]).call()
-    on_k = contract.functions.getBatch(sealed["keccak"]["batch_id"]).call()
+    onchain = fetch_onchain(contract, sealed)
     anchor = ing["central_anchor"]
     rows = []
-    for sc in ["Whitespace added", "Trailing newline", "Unicode lookalike", "Swap two records", "Truncate last record"]:
+    for sc in scenarios:
         for _ in range(trials):
-            recs = [dict(r) for r in records]
-            if sc == "Whitespace added":
-                recs[rng.randrange(n)][target_col] += " "
-            elif sc == "Trailing newline":
-                recs[rng.randrange(n)][target_col] += "\n"
-            elif sc == "Unicode lookalike":
-                i = rng.randrange(n); txt = recs[i][target_col]
-                recs[i][target_col] = txt.replace("a", "\u0430", 1) if "a" in txt else txt + "\u200b"
-            elif sc == "Swap two records":
-                if n < 2: continue
-                i, j = rng.sample(range(n), 2); recs[i], recs[j] = recs[j], recs[i]
-            elif sc == "Truncate last record":
-                if n < 2: continue
-                recs = recs[:-1]
-            b_root = build_merkle_tree([hash_record(r, csv_cols, blake3_256) for r in recs], blake3_256)[-1][0]
-            k_root = build_merkle_tree([hash_record(r, csv_cols, keccak256) for r in recs], keccak256)[-1][0]
+            recs = EDGE_SCENARIOS[sc]([dict(r) for r in records], target_col, rng)
+            if recs is None: continue
             head, root, cnt = sha_candidate_state(recs, csv_cols)
-            rows.append({"scenario": sc,
-                         "SHA-256": head != anchor["head_hash"] or root != anchor["merkle_root"] or cnt != anchor["count"],
-                         "Keccak-256": k_root != bytes(on_k[0]) or len(recs) != on_k[1],
-                         "BLAKE3": b_root != bytes(on_b[0]) or len(recs) != on_b[1]})
+            central_flag = head != anchor["head_hash"] or root != anchor["merkle_root"] or cnt != anchor["count"]
+            rows.append({"scenario": sc, CENTRAL: central_flag, **detect_against_chain(recs, csv_cols, onchain)})
     return rows
-
-SECURITY_REFERENCE = [
-    {"Property": "Construction", "SHA-256": "Merkle–Damgård", "Keccak-256": "Sponge", "BLAKE3": "Merkle tree + ChaCha-based compression"},
-    {"Property": "Collision resistance (generic)", "SHA-256": "~128-bit", "Keccak-256": "~128-bit", "BLAKE3": "~128-bit"},
-    {"Property": "Preimage resistance (generic)", "SHA-256": "~256-bit", "Keccak-256": "~256-bit", "BLAKE3": "~256-bit"},
-    {"Property": "Length-extension attack", "SHA-256": "Vulnerable", "Keccak-256": "Immune", "BLAKE3": "Immune"},
-    {"Property": "Standardization", "SHA-256": "NIST FIPS 180-4", "Keccak-256": "Ethereum variant (SHA-3 uses different padding, FIPS 202)", "BLAKE3": "Not NIST-standardized"},
-    {"Property": "Cryptanalysis maturity", "SHA-256": "Very long (2001)", "Keccak-256": "Long (SHA-3 competition winner)", "BLAKE3": "Short (2020)"},
-    {"Property": "Security margin", "SHA-256": "Large", "Keccak-256": "Very large", "BLAKE3": "Smaller (fewer rounds, built for speed)"},
-    {"Property": "Native EVM verification", "SHA-256": "Precompile", "Keccak-256": "Native opcode", "BLAKE3": "None (off-chain only)"},
-]
 
 # ==============================================================================
 # NAVIGATION & SESSION STATE INITIALIZATION
@@ -1935,22 +1963,46 @@ elif selected_step == STEP_LABELS[4]:
                 st.metric("SRR at current N", f"{srr:.4f}%")
 
         # ---------- 4.11 Security comparison ----------
-        st.markdown("### 4.11 Security Comparison (SHA-256 vs Keccak-256 vs BLAKE3)")
-        st.markdown("**A. Design properties** (reference values from the published specifications)")
-        st.dataframe(pd.DataFrame(SECURITY_REFERENCE), use_container_width=True, hide_index=True)
-        st.caption("Sources: NIST FIPS 180-4 (SHA-2), NIST FIPS 202 (SHA-3/Keccak), BLAKE3 specification. Verify against current cryptanalysis before citing.")
+        st.markdown("### 4.11 Security Comparison")
+        hash_names = list(HASH_FUNCS.keys())
+        systems = [CENTRAL] + list(ANCHORED.keys())
+        bits_map = {nm: digest_bits(fn) for nm, fn in HASH_FUNCS.items()}
 
-        sc1, sc2 = st.columns([2, 1])
-        sec_trials = sc1.slider("Security test trials", 20, 500, 100, key="t5_sec_trials")
-        sc2.write(""); sc2.write("")
-        if sc2.button("🔐 Run Security Tests", use_container_width=True, key="t5_run_sec"):
+        # A. Design properties: derived rows are computed, literature rows are editable
+        st.markdown("**A. Design properties**")
+        st.dataframe(pd.DataFrame([
+            {"Property": "Digest size (measured)", **{nm: f"{bits_map[nm]}-bit" for nm in hash_names}},
+            {"Property": "Generic collision bound (digest / 2)", **{nm: f"~{bits_map[nm] // 2}-bit" for nm in hash_names}},
+            {"Property": "Generic preimage bound (digest size)", **{nm: f"~{bits_map[nm]}-bit" for nm in hash_names}},
+        ]), use_container_width=True, hide_index=True)
+
+        prop_order = []
+        for prof in HASH_PROFILES.values():
+            for p in prof:
+                if p not in prop_order:
+                    prop_order.append(p)
+        lit_df = pd.DataFrame([
+            {"Property": p, **{nm: HASH_PROFILES.get(nm, {}).get(p, "") for nm in hash_names}} for p in prop_order
+        ])
+        lit_df = st.data_editor(lit_df, use_container_width=True, hide_index=True, num_rows="dynamic", key="t5_profile_editor")
+        st.caption("The three rows above are computed from the hash functions. The table below them is literature-based "
+                   "(NIST FIPS 180-4, FIPS 202, BLAKE3 spec) and editable: change a cell or add a row to match your report.")
+
+        # Controls
+        cA, cB, cC = st.columns(3)
+        sec_trials = cA.slider("Avalanche trials", 20, 1000, 200, key="t5_sec_trials")
+        insider_trials = cB.slider("Insider-attack trials", 3, 100, 20, key="t5_ins_trials")
+        edge_trials = cC.slider("Trials per edge case", 1, 20, 5, key="t5_edge_trials")
+        edge_pick = st.multiselect("Edge-case scenarios", list(EDGE_SCENARIOS.keys()),
+                                   default=list(EDGE_SCENARIOS.keys()), key="t5_edge_pick")
+        if st.button("🔐 Run Security Tests", type="primary", use_container_width=True, key="t5_run_sec"):
             with st.spinner("Running avalanche, insider-attack and edge-case tests..."):
                 st.session_state["t5_sec"] = {
                     "sig": sig,
                     "avalanche": run_avalanche_test(ing, sec_trials),
                     "speed": measure_hash_speed(ing),
-                    "insider": run_insider_attack(ing, contract, s, min(sec_trials, 30)),
-                    "edge": run_edge_cases(ing, contract, s),
+                    "insider": run_insider_attack(ing, contract, s, insider_trials),
+                    "edge": run_edge_cases(ing, contract, s, edge_pick, edge_trials),
                 }
         sec = st.session_state.get("t5_sec")
         sec = sec if sec and sec["sig"] == sig else None
@@ -1959,23 +2011,32 @@ elif selected_step == STEP_LABELS[4]:
         if sec is None:
             st.info("Click **Run Security Tests** to measure avalanche effect, insider-attack detection and edge-case tampering on your data.")
         else:
-            names = list(HASH_FUNCS.keys())
-
             # B. Avalanche
-            st.markdown("**B. Avalanche effect** (1 flipped input bit → % of 256 output bits changed; ideal ≈ 50%)")
+            st.markdown(f"**B. Avalanche effect** (1 flipped input bit → % of output bits changed; ideal ≈ {IDEAL_AVALANCHE_PCT:.0f}%)")
             av_rows = []
-            for nm in names:
+            for nm in hash_names:
                 v = sec["avalanche"][nm]
                 mean = sum(v) / len(v)
                 std = (sum((x - mean) ** 2 for x in v) / len(v)) ** 0.5
-                av_rows.append({"Hash": nm, "Mean %": mean, "Std Dev": std, "Min %": min(v), "Max %": max(v), "Deviation from 50%": abs(mean - 50)})
+                av_rows.append({"Hash": nm, "Mean %": mean, "Std Dev": std, "Min %": min(v), "Max %": max(v),
+                                f"Deviation from {IDEAL_AVALANCHE_PCT:.0f}%": abs(mean - IDEAL_AVALANCHE_PCT)})
             av_df = pd.DataFrame(av_rows).set_index("Hash")
             a1, a2 = st.columns([1.3, 1])
             a1.dataframe(av_df.style.format("{:.2f}"), use_container_width=True)
-            a2.bar_chart(av_df[["Mean %"]], height=200)
+
+            pooled = [x / 100 * bits_map[nm] for nm in hash_names for x in sec["avalanche"][nm]]
+            width = max(1, round((max(pooled) - min(pooled)) / 15))   # bin width derived from the data
+            hist = pd.DataFrame({
+                nm: pd.Series([round(x / 100 * bits_map[nm] / width) * width for x in sec["avalanche"][nm]]).value_counts(normalize=True) * 100
+                for nm in hash_names
+            }).fillna(0).sort_index()
+            hist.index.name = "Output bits changed"
+            a2.line_chart(hist, height=200)
+            st.caption(f"Right: share of trials (%) per number of flipped output bits (bin width = {width} bits, derived from your results). "
+                       f"A good hash gives a bell curve centred at {IDEAL_AVALANCHE_PCT:.0f}% of the digest.")
 
             # C. Raw speed
-            st.markdown("**C. Raw hashing cost** (same record payloads for all three)")
+            st.markdown("**C. Raw hashing cost** (same record payloads for all hashes)")
             sp_df = pd.DataFrame(sec["speed"]).T.rename(columns={"us_per_hash": "µs / hash", "mb_per_s": "MB/s"})
             s1c, s2c = st.columns([1.3, 1])
             s1c.dataframe(sp_df.style.format("{:.2f}"), use_container_width=True)
@@ -1984,41 +2045,46 @@ elif selected_step == STEP_LABELS[4]:
             # D. Insider attack
             st.markdown("**D. Insider attack** (attacker edits a record and recomputes every centralized hash, chain, root and stored anchor)")
             ins = sec["insider"]
-            ins_counts = {nm: sum(1 for r in ins if r[nm]) for nm in names}
+            ins_counts = {nm: sum(1 for r in ins if r[nm]) for nm in systems}
             ins_df = pd.DataFrame([{
                 "System": nm,
                 "Detected": f"{ins_counts[nm]}/{len(ins)}",
                 "Detection %": ins_counts[nm] / len(ins) * 100 if ins else 0.0,
-            } for nm in names]).set_index("System")
+            } for nm in systems]).set_index("System")
             d1, d2 = st.columns([1.3, 1])
             d1.dataframe(ins_df.style.format({"Detection %": "{:.1f}"}), use_container_width=True)
             d2.bar_chart(ins_df[["Detection %"]], height=200)
             if ins:
-                if ins_counts["SHA-256"] < len(ins) and ins_counts["BLAKE3"] == len(ins) and ins_counts["Keccak-256"] == len(ins):
-                    st.success(f"The centralized SHA-256 system missed {len(ins) - ins_counts['SHA-256']}/{len(ins)} insider attacks because the attacker could rewrite its hashes and anchor. Both on-chain roots caught all of them.")
+                missed = [nm for nm in systems if ins_counts[nm] < len(ins)]
+                caught_all = [nm for nm in systems if ins_counts[nm] == len(ins)]
+                if missed and caught_all:
+                    st.success(f"Missed some insider attacks: {', '.join(missed)}. Caught all: {', '.join(caught_all)}.")
+                elif not missed:
+                    st.info("Every system caught every insider attack in this run.")
                 else:
-                    st.info("Compare the detection rates above to see which systems resisted the insider attack.")
+                    st.warning("No system caught every insider attack in this run.")
 
             # E. Edge cases
             st.markdown("**E. Edge-case tampering** (honest anchors; subtle changes)")
             edge_df = pd.DataFrame(sec["edge"])
+            edge_rows = []
             if not edge_df.empty:
-                grp = edge_df.groupby("scenario", sort=False)[names].agg(["sum", "count"])
-                edge_rows = []
+                grp = edge_df.groupby("scenario", sort=False)[systems].agg(["sum", "count"])
                 for sc_name in grp.index:
                     row = {"Scenario": sc_name}
-                    for nm in names:
+                    for nm in systems:
                         row[nm] = f"{int(grp.loc[sc_name, (nm, 'sum')])}/{int(grp.loc[sc_name, (nm, 'count')])}"
                     edge_rows.append(row)
                 st.dataframe(pd.DataFrame(edge_rows), use_container_width=True, hide_index=True)
             else:
-                st.info("Edge cases need at least 2 records.")
+                st.info("No edge-case results (pick at least one scenario, and use 2+ records for swap/truncate).")
 
             sec_report = {
+                "properties_literature": lit_df.to_dict(orient="records"),
                 "avalanche": {r["Hash"]: {k: round(v, 3) for k, v in r.items() if k != "Hash"} for r in av_rows},
                 "speed": sec["speed"],
-                "insider_detected": {nm: f"{ins_counts[nm]}/{len(ins)}" for nm in names},
-                "edge_cases": edge_rows if not edge_df.empty else [],
+                "insider_detected": {nm: f"{ins_counts[nm]}/{len(ins)}" for nm in systems},
+                "edge_cases": edge_rows,
             }
 
         # ---------- Export ----------
