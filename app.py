@@ -970,7 +970,7 @@ with st.sidebar:
     st.divider()
     st.markdown("### Pipeline Progress")
     if "dataset_name" in st.session_state:
-        st.write(f"📄 File: `{st.session_state['dataset_name']}`")
+        st.write(f"📜 Session Attacks: **{len(st.session_state.get('attack_history', []))}**")
     st.write("✅ Step 1: Ingested" if "ingested" in st.session_state else "⬜ Step 1: Pending Ingestion")
     st.write("✅ Step 2: Anchored On-Chain" if "sealed" in st.session_state else "⬜ Step 2: Pending Anchor")
     st.write(f"📜 Session Attacks: **{len(st.session_state['attack_history'])}**")
