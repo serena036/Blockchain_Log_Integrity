@@ -1569,7 +1569,9 @@ elif selected_step == STEP_LABELS[2]:
 
             high_similarity_alert = is_attack and (sim_pct >= 90.0)
 
-            # Measure full-batch hash generation separately for a fair comparison.
+            # Measure actual full-batch hash generation separately for this Step 3 run.
+            # The intervals include each algorithm's hash construction (and Merkle
+            # construction where applicable), but exclude blockchain reads/root comparison.
             # SHA-256 uses its chained-entry + Merkle construction; Keccak-256 and
             # BLAKE3 use the same salted-record Merkle-tree pipeline.
             t_sha_hash = time.perf_counter()
@@ -1614,6 +1616,11 @@ elif selected_step == STEP_LABELS[2]:
                 "sim_pct": sim_pct,
                 "closest_ref": closest_ref,
                 "high_sim_alert": high_similarity_alert,
+                "hash_generation_ms": {
+                    "sha256": round(sha_hash_ms, 4),
+                    "keccak256": round(k_hash_ms, 4),
+                    "blake3": round(b_hash_ms, 4),
+                },
                 "sha": {
                     "tampered": res_sha["tampered"],
                     "reasons": res_sha["reasons"],
@@ -1701,6 +1708,7 @@ elif selected_step == STEP_LABELS[2]:
                         st.markdown("- **Attack Type Detected:** `Authentic (No Tampering)`")
                         st.markdown(f"- **Similar Record Index:** `#{res['target_idx']}` (`100.00%`)")
 
+                    st.markdown(f"- **Hash Generation Time:** `{res['hash_generation_ms']['sha256']:.4f} ms`")
                     st.markdown(f"- **Audit Latency:** `{res['sha']['t_ms']:.2f} ms`")
                     if res["sha"]["reasons"]:
                         st.caption(f"SQL/Chain Flags: `{res['sha']['reasons']}`")
@@ -1728,6 +1736,7 @@ elif selected_step == STEP_LABELS[2]:
                         st.markdown("- **Attack Type Detected:** `Authentic (No Tampering)`")
                         st.markdown(f"- **Similar Record Index:** `#{res['target_idx']}` (`100.00%`)")
 
+                    st.markdown(f"- **Hash Generation Time:** `{res['hash_generation_ms']['keccak256']:.4f} ms`")
                     st.markdown(f"- **Audit Latency:** `{res['keccak']['t_ms']:.2f} ms`")
                     st.code(f"On-Chain:  {res['keccak']['onchain_root'][:22]}...\nCandidate: {res['keccak']['cand_root'][:22]}...", language="text")
 
@@ -1748,6 +1757,7 @@ elif selected_step == STEP_LABELS[2]:
                         st.markdown("- **Attack Type Detected:** `Authentic (No Tampering)`")
                         st.markdown(f"- **Similar Record Index:** `#{res['target_idx']}` (`100.00%`)")
 
+                    st.markdown(f"- **Hash Generation Time:** `{res['hash_generation_ms']['blake3']:.4f} ms`")
                     st.markdown(f"- **Audit Latency:** `{res['blake3']['t_ms']:.2f} ms`")
                     st.code(f"On-Chain:  {res['blake3']['onchain_root'][:22]}...\nCandidate: {res['blake3']['cand_root'][:22]}...", language="text")
 
