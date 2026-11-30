@@ -970,7 +970,7 @@ with st.sidebar:
     st.divider()
     st.markdown("### Pipeline Progress")
     if "dataset_name" in st.session_state:
-        st.write(f"📜 Session Attacks: **{len(st.session_state.get('attack_history', []))}**")
+        st.write(f"📄 File: `{st.session_state['dataset_name']}`")
     st.write("✅ Step 1: Ingested" if "ingested" in st.session_state else "⬜ Step 1: Pending Ingestion")
     st.write("✅ Step 2: Anchored On-Chain" if "sealed" in st.session_state else "⬜ Step 2: Pending Anchor")
     st.write(f"📜 Session Attacks: **{len(st.session_state['attack_history'])}**")
@@ -1882,7 +1882,7 @@ elif selected_step == STEP_LABELS[4]:
         # ---------- Manual-test-only evaluation ----------
         # Step 5 must never launch attacks or benchmarks automatically.
         # It only reads test records created by the user's actions in Steps 3 and 4.
-       
+      
         suite_rows = []
         bench_rows = []
 
