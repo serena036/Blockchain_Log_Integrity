@@ -25,7 +25,10 @@ st.set_page_config(
     page_title="Blockchain Log Integrity Verification System",
     page_icon="🛡️",
     layout="wide"
+    
 )
+if "attack_history" not in st.session_state:
+    st.session_state["attack_history"] = []
 
 # ==============================================================================
 # CORE CRYPTOGRAPHIC & PIPELINE FUNCTIONS (MODULES 1–5)
