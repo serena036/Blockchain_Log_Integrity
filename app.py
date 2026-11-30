@@ -597,7 +597,7 @@ def format_byte_size(num_bytes: int) -> str:
 
 # --- Step 5 helpers (FYP Section 4.10) ---
 STORED_RECORD_FIELDS = {
-    "BLAKE3 hash (bytes32)": 32,
+    "Hash digest (bytes32; SHA-256 / Keccak-256 / BLAKE3)": 32,
     "Log/batch identifier (uint256)": 32,
     "Record count (uint256)": 32,
     "Timestamp (uint256)": 32,
@@ -1979,7 +1979,7 @@ elif selected_step == STEP_LABELS[4]:
         # ---------- Manual-test-only evaluation ----------
         # Step 5 must never launch attacks or benchmarks automatically.
         # It only reads test records created by the user's actions in Steps 3 and 4.
-       
+        
         suite_rows = []
         bench_rows = []
 
@@ -2167,18 +2167,31 @@ elif selected_step == STEP_LABELS[4]:
 
         # ---------- 4.10.6 ----------
         st.markdown("### 4.10.6 Storage Footprint Reduction Ratio (SRR)")
-        s1, s2 = st.columns([1, 1.2])
+        st.caption("Compare the storage footprint of all three 256-bit hash algorithms. "
+                   "Each digest is 32 bytes; the same batch metadata fields are included for a fair comparison.")
+        s1, s2 = st.columns([1, 1.35])
         with s1:
             st.dataframe(pd.DataFrame(
-                [{"Stored on-chain": k, "Bytes": v} for k, v in STORED_RECORD_FIELDS.items()]
-                + [{"Stored on-chain": "TOTAL", "Bytes": stored_bytes}]), use_container_width=True, hide_index=True)
-            st.caption("SRR = (Original − Stored) / Original × 100%")
+                [{"Stored data": k, "Bytes": v} for k, v in STORED_RECORD_FIELDS.items()]
+                + [{"Stored data": "TOTAL (per algorithm)", "Bytes": stored_bytes}]),
+                use_container_width=True, hide_index=True)
+            st.caption("SRR = (Original log size − Stored footprint) / Original log size × 100%")
         with s2:
-            if bdf is not None:
-                srr_df = pd.DataFrame({"SRR %": ((bdf["raw_bytes"] - stored_bytes) / bdf["raw_bytes"] * 100).round(4)})
-                st.bar_chart(srr_df, height=220)
-            else:
-                st.metric("SRR at current N", f"{srr:.4f}%")
+            srr_algorithms = ["SHA-256", "Keccak-256", "BLAKE3"]
+            srr_comparison = pd.DataFrame([
+                {
+                    "Algorithm": algorithm,
+                    "Digest Size (bytes)": 32,
+                    "Metadata + Digest (bytes)": stored_bytes,
+                    "Original Log Size (bytes)": raw_bytes,
+                    "SRR (%)": round((raw_bytes - stored_bytes) / max(raw_bytes, 1) * 100, 4),
+                }
+                for algorithm in srr_algorithms
+            ])
+            st.dataframe(srr_comparison, use_container_width=True, hide_index=True)
+        st.info("SHA-256, Keccak-256 and BLAKE3 all produce 256-bit (32-byte) digests. "
+                "With identical metadata and storage fields, their calculated SRR is expected to be the same. "
+                "This comparison measures digest-plus-metadata storage, not the algorithms' internal memory usage.")
 
         # ---------- 4.11 Security comparison ----------
         st.markdown("### 4.11 Security Comparison")
@@ -2416,7 +2429,15 @@ elif selected_step == STEP_LABELS[4]:
             "accuracy": {k: {kk: (None if vv is None else round(vv, 3)) for kk, vv in v.items()} for k, v in conf.items()},
             "detection_by_vector": {f"{v}|{n}": f"{c}/{t}" for (v, n), (c, t) in vec_stats.items()},
             "benchmark": bench_rows,
-            "srr": {"original_bytes": raw_bytes, "stored_bytes": stored_bytes, "srr_pct": round(srr, 4)},
+            "srr": {
+                "original_bytes": raw_bytes,
+                "stored_bytes_per_algorithm": stored_bytes,
+                "algorithms": {
+                    name: {"digest_bytes": 32, "stored_bytes": stored_bytes,
+                           "srr_pct": round((raw_bytes - stored_bytes) / max(raw_bytes, 1) * 100, 4)}
+                    for name in ("SHA-256", "Keccak-256", "BLAKE3")
+                },
+            },
             "security_comparison": sec_report,
             "blockchain_immutability": imm_report,
             "forensic_evidence_reliability": forensic_report,
