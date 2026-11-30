@@ -1951,28 +1951,18 @@ elif selected_step == STEP_LABELS[4]:
         n_records = ing["batch_size"]
         sig = f"{s['blake3']['batch_id']}-{s['keccak']['batch_id']}"
 
-        # ---------- Run controls ----------
-        with st.container(border=True):
-            rc1, rc2, rc3 = st.columns([1, 1, 1])
-            trials = rc1.slider("Trials per tamper type", 3, 50, 10)
-            repeats = rc2.slider("Timing repeats per size", 1, 5, 3)
-            rc3.write(""); rc3.write("")
-            if rc3.button("▶️ Run Evaluation Suite", type="primary", use_container_width=True):
-                with st.spinner("Running tamper tests and scaling benchmark..."):
-                    st.session_state["t5_suite"] = {"sig": sig, "rows": run_tamper_suite(ing, contract, s, trials)}
-                    st.session_state["t5_bench"] = {"sig": sig, "rows": run_scaling_benchmark(ing, contract, s, repeats)}
-            st.caption("Also uses your manual runs from Step 3 and Step 4. Results reset when you re-ingest and re-anchor.")
-
-        suite = st.session_state.get("t5_suite")
-        suite_rows = suite["rows"] if suite and suite["sig"] == sig else []
-        bench = st.session_state.get("t5_bench")
-        bench_rows = bench["rows"] if bench and bench["sig"] == sig else []
+        # ---------- Manual-test-only evaluation ----------
+        # Step 5 must never launch attacks or benchmarks automatically.
+        # It only reads test records created by the user's actions in Steps 3 and 4.
+        st.caption("Evaluation updates automatically from your actual Step 3 and Step 4 test runs. No attacks or benchmarks are launched from this page. Results reset when you re-ingest and re-anchor.")
+        suite_rows = []
+        bench_rows = []
 
         # ---------- Collect events for 4.10.1 / 4.10.2 ----------
         # Keep each test source separate so users can see exactly where results came from.
         events = {name: [] for name, *_ in SYSTEMS}  # combined (truth_tampered, flagged) events
         source_counts = {name: {"Step 3 Attack": 0, "Step 3 Normal Control": 0,
-                                "Step 4 Proof": 0, "Step 5 Evaluation Suite": 0}
+                                "Step 4 Proof": 0}
                          for name, *_ in SYSTEMS}
         vec_stats = {}  # (vector, system) -> [caught, total]
 
@@ -2004,12 +1994,6 @@ elif selected_step == STEP_LABELS[4]:
                     if r.get("is_tampered"):
                         add_vec("Edit", name, flagged)
 
-            # Step 5: only count automated tests after Run Evaluation Suite is executed.
-            for r in suite_rows:
-                events[name].append((bool(r.get("truth", False)), bool(r.get(flag_key, False))))
-                source_counts[name]["Step 5 Evaluation Suite"] += 1
-                if r.get("truth"):
-                    add_vec(r.get("scenario", "Other"), name, bool(r.get(flag_key, False)))
 
         def confusion(evts):
             tp = sum(1 for t, f in evts if t and f);      fn = sum(1 for t, f in evts if t and not f)
@@ -2019,6 +2003,13 @@ elif selected_step == STEP_LABELS[4]:
                     "Accuracy %": (tp + tn) / tot * 100 if tot else None,
                     "Detection %": tp / (tp + fn) * 100 if (tp + fn) else None}
         conf = {name: confusion(ev) for name, ev in events.items()}
+        # Detection accuracy remains pending until the user has performed at least
+        # one real manual attack in Step 3. Normal-control/proof activity alone
+        # must not make an untested attack detector appear evaluated.
+        for system_name in conf:
+            if source_counts[system_name]["Step 3 Attack"] == 0:
+                conf[system_name]["Accuracy %"] = None
+                conf[system_name]["Detection %"] = None
         last = bench_rows[-1] if bench_rows else None
 
         # ---------- Headline metrics ----------
@@ -2047,7 +2038,7 @@ elif selected_step == STEP_LABELS[4]:
         # Do not display zero counts or imply 0%/100% performance before testing.
         acc_display = acc_df.copy().astype(object)
         for system_name in acc_display.index:
-            if int(conf[system_name]["Total"]) == 0:
+            if source_counts[system_name]["Step 3 Attack"] == 0:
                 acc_display.loc[system_name, :] = "Pending Test"
             else:
                 for metric in ("TP", "TN", "FP", "FN"):
@@ -2064,17 +2055,17 @@ elif selected_step == STEP_LABELS[4]:
         source_df.index.name = "Algorithm"
         st.dataframe(source_df, use_container_width=True)
         total_recorded_events = sum(v["Total"] for v in conf.values())
-        if total_recorded_events == 0:
-            st.info("Pending Test — no manual attacks, normal-control checks, proof runs, or automated evaluation-suite tests have been recorded for this dataset.")
+        if not any(v["Step 3 Attack"] > 0 for v in source_counts.values()):
+            st.info("Pending Test — no manual attack has been performed in Step 3. Run an actual attack simulation there to evaluate detection accuracy.")
         else:
-            st.caption("Only tests actually executed are counted. Step 3 manual attacks, Step 3 normal controls, Step 4 proof checks, and Step 5 automated suite tests are tracked separately above and combined for the overall confusion matrix.")
+            st.caption("Only manually executed Step 3 attacks, Step 3 normal controls, and Step 4 proof checks are included. No dataset attacks or benchmarks are launched from Step 5.")
 
         chart_df = acc_df[acc_df["Accuracy %"].notna()]
         if not chart_df.empty:
             st.bar_chart(chart_df[["Accuracy %"]].astype(float), height=200)
         else:
-            st.info("Pending Test — run an actual Step 3, Step 4, or Step 5 test to generate evaluation results.")
-        st.caption("Accuracy = (TP+TN)/(TP+TN+FP+FN). Only executed Step 3, Step 4 and Step 5 suite runs are included; test sources are shown separately above.")
+            st.info("Pending Test — perform an actual manual test in Step 3 or verify a proof in Step 4 to generate evaluation results.")
+        st.caption("Accuracy = (TP+TN)/(TP+TN+FP+FN). Only manually executed Step 3 and Step 4 tests are included; test sources are shown separately above.")
 
         # ---------- 4.10.2 ----------
         st.markdown("### 4.10.2 Tampering Detection Rate by Modification Vector")
@@ -2091,7 +2082,7 @@ elif selected_step == STEP_LABELS[4]:
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
             st.bar_chart(pd.DataFrame(chart).T, height=240)
         else:
-            st.info("Click **Run Evaluation Suite** or run attacks in Step 3.")
+            st.info("Pending Test — perform an actual attack simulation in Step 3 to evaluate tampering detection.")
 
         if bench_rows:
             bdf = pd.DataFrame(bench_rows)
@@ -2122,7 +2113,7 @@ elif selected_step == STEP_LABELS[4]:
                 st.line_chart(bdf[["mem_hash_mb", "mem_verify_mb"]].rename(columns={"mem_hash_mb": "Hashing", "mem_verify_mb": "Verification"}), height=220)
             st.caption("CPU is process-wide (includes Streamlit); memory is peak Python allocation via tracemalloc.")
         else:
-            st.info("Click **Run Evaluation Suite** to generate hash time, verification time and CPU/memory results (4.10.3 – 4.10.5).")
+            st.info("Pending Test — timing and CPU/memory measurements are not run automatically. They require a separately executed benchmark.")
             bdf = None
 
         # ---------- 4.10.6 ----------
