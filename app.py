@@ -1969,26 +1969,47 @@ elif selected_step == STEP_LABELS[4]:
         bench_rows = bench["rows"] if bench and bench["sig"] == sig else []
 
         # ---------- Collect events for 4.10.1 / 4.10.2 ----------
-        events = {name: [] for name, *_ in SYSTEMS}        # (truth_tampered, flagged)
-        vec_stats = {}                                     # (vector, system) -> [caught, total]
+        # Keep each test source separate so users can see exactly where results came from.
+        events = {name: [] for name, *_ in SYSTEMS}  # combined (truth_tampered, flagged) events
+        source_counts = {name: {"Step 3 Attack": 0, "Step 3 Normal Control": 0,
+                                "Step 4 Proof": 0, "Step 5 Evaluation Suite": 0}
+                         for name, *_ in SYSTEMS}
+        vec_stats = {}  # (vector, system) -> [caught, total]
+
         def add_vec(vec, system, caught):
-            d = vec_stats.setdefault((vec, system), [0, 0]); d[0] += int(caught); d[1] += 1
+            d = vec_stats.setdefault((vec, system), [0, 0])
+            d[0] += int(caught)
+            d[1] += 1
 
         for name, h_key, modes, fp_key, flag_key, t4_key in SYSTEMS:
+            # Step 3: manually executed attack simulations only.
             for h in history:
-                if h["data_mode"] in modes:
-                    caught = h[h_key] == "TAMPERED"
-                    events[name].append((True, caught)); add_vec(vector_of(h["attack_type_detected"]), name, caught)
+                if h.get("data_mode") in modes:
+                    caught = h.get(h_key) == "TAMPERED"
+                    events[name].append((True, caught))
+                    source_counts[name]["Step 3 Attack"] += 1
+                    add_vec(vector_of(h.get("attack_type_detected", "Other")), name, caught)
+
+            # Step 3: manually executed normal-control checks only.
             for c in control_runs:
-                events[name].append((False, c[fp_key]))
+                events[name].append((False, bool(c.get(fp_key, False))))
+                source_counts[name]["Step 3 Normal Control"] += 1
+
+            # Step 4: only count a proof after the user actually clicks Verify.
             if t4_key:
                 for r in t4_runs:
-                    flagged = not r[t4_key]
-                    events[name].append((r["is_tampered"], flagged))
-                    if r["is_tampered"]: add_vec("Edit", name, flagged)
+                    flagged = not bool(r.get(t4_key, False))
+                    events[name].append((bool(r.get("is_tampered", False)), flagged))
+                    source_counts[name]["Step 4 Proof"] += 1
+                    if r.get("is_tampered"):
+                        add_vec("Edit", name, flagged)
+
+            # Step 5: only count automated tests after Run Evaluation Suite is executed.
             for r in suite_rows:
-                events[name].append((r["truth"], r[flag_key]))
-                if r["truth"]: add_vec(r["scenario"], name, r[flag_key])
+                events[name].append((bool(r.get("truth", False)), bool(r.get(flag_key, False))))
+                source_counts[name]["Step 5 Evaluation Suite"] += 1
+                if r.get("truth"):
+                    add_vec(r.get("scenario", "Other"), name, bool(r.get(flag_key, False)))
 
         def confusion(evts):
             tp = sum(1 for t, f in evts if t and f);      fn = sum(1 for t, f in evts if t and not f)
@@ -2035,12 +2056,25 @@ elif selected_step == STEP_LABELS[4]:
                     value = acc_df.loc[system_name, metric]
                     acc_display.loc[system_name, metric] = f"{value:.2f}" if pd.notna(value) else "Pending Test"
         st.dataframe(acc_display, use_container_width=True)
+
+        # Transparent source breakdown: a result is never presented without showing
+        # whether it came from a manual Step 3 action, Step 4 proof, or Step 5 suite.
+        st.markdown("#### Test Run Breakdown")
+        source_df = pd.DataFrame(source_counts).T
+        source_df.index.name = "Algorithm"
+        st.dataframe(source_df, use_container_width=True)
+        total_recorded_events = sum(v["Total"] for v in conf.values())
+        if total_recorded_events == 0:
+            st.info("Pending Test — no manual attacks, normal-control checks, proof runs, or automated evaluation-suite tests have been recorded for this dataset.")
+        else:
+            st.caption("Only tests actually executed are counted. Step 3 manual attacks, Step 3 normal controls, Step 4 proof checks, and Step 5 automated suite tests are tracked separately above and combined for the overall confusion matrix.")
+
         chart_df = acc_df[acc_df["Accuracy %"].notna()]
         if not chart_df.empty:
             st.bar_chart(chart_df[["Accuracy %"]].astype(float), height=200)
         else:
-            st.info("Pending Test — run an attack, a normal control test, a proof test, or the Evaluation Suite to generate evaluation results.")
-        st.caption("Accuracy = (TP+TN)/(TP+TN+FP+FN). Includes Step 3, Step 4 and suite runs. Systems with no recorded evaluation events are shown as Pending Test.")
+            st.info("Pending Test — run an actual Step 3, Step 4, or Step 5 test to generate evaluation results.")
+        st.caption("Accuracy = (TP+TN)/(TP+TN+FP+FN). Only executed Step 3, Step 4 and Step 5 suite runs are included; test sources are shown separately above.")
 
         # ---------- 4.10.2 ----------
         st.markdown("### 4.10.2 Tampering Detection Rate by Modification Vector")
