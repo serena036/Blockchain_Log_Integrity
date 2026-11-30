@@ -1979,7 +1979,7 @@ elif selected_step == STEP_LABELS[4]:
         # ---------- Manual-test-only evaluation ----------
         # Step 5 must never launch attacks or benchmarks automatically.
         # It only reads test records created by the user's actions in Steps 3 and 4.
-        st.caption("Evaluation updates automatically from your actual Step 3 and Step 4 test runs. No attacks or benchmarks are launched from this page. Results reset when you re-ingest and re-anchor.")
+       
         suite_rows = []
         bench_rows = []
 
