@@ -597,7 +597,7 @@ def format_byte_size(num_bytes: int) -> str:
 
 # --- Step 5 helpers (FYP Section 4.10) ---
 STORED_RECORD_FIELDS = {
-    "BLAKE3 hash (bytes32)": 32,
+    "Hash digest (bytes32; SHA-256 / Keccak-256 / BLAKE3)": 32,
     "Log/batch identifier (uint256)": 32,
     "Record count (uint256)": 32,
     "Timestamp (uint256)": 32,
@@ -887,104 +887,6 @@ def run_immutability_tests(contract, sealed, owner, attacker, n_records):
                      "Actual": "Unchanged" if intact else "CHANGED", "Pass": intact})
     return rows
 
-def run_localization_test(ing, sealed, contract, trials, edits_per_trial, seed=41):
-    """Edit k random records, then use Merkle proofs against the on-chain root to find exactly which ones changed."""
-    rng = random.Random(seed)
-    records, csv_cols, target_col = ing["records"], ing["csv_cols"], ing["target_col"]
-    n = len(records)
-    k = max(1, min(edits_per_trial, n))
-    out = {}
-    for name, key in ANCHORED.items():
-        fn = HASH_FUNCS[name]
-        root = bytes(contract.functions.getBatch(sealed[key]["batch_id"]).call()[0])
-        proofs = [generate_merkle_proof(sealed[key]["tree"], i) for i in range(n)]
-        exact = missed = false_acc = 0
-        for _ in range(trials):
-            edited = set(rng.sample(range(n), k))
-            recs = [dict(r) for r in records]
-            for i in edited:
-                recs[i][target_col] += " tampered"
-            flagged = {i for i in range(n)
-                       if not verify_merkle_proof(hash_record(recs[i], csv_cols, fn), proofs[i], root, fn)}
-            exact += int(flagged == edited)
-            missed += len(edited - flagged)
-            false_acc += len(flagged - edited)
-        out[name] = {"trials": trials, "k": k, "exact": exact, "missed": missed, "false_acc": false_acc}
-    return out
-
-def run_proof_reliability(ing, sealed, contract, samples, seed=51):
-    """Authentic records must verify, tampered ones must be rejected, using only record + proof + on-chain root."""
-    rng = random.Random(seed)
-    records, csv_cols, target_col = ing["records"], ing["csv_cols"], ing["target_col"]
-    n = len(records)
-    out = {}
-    for name, key in ANCHORED.items():
-        fn = HASH_FUNCS[name]
-        root = bytes(contract.functions.getBatch(sealed[key]["batch_id"]).call()[0])
-        auth_ok = tamp_rej = steps = 0
-        for _ in range(samples):
-            i = rng.randrange(n)
-            proof = generate_merkle_proof(sealed[key]["tree"], i)
-            steps += len(proof)
-            auth_ok += int(verify_merkle_proof(hash_record(records[i], csv_cols, fn), proof, root, fn))
-            forged = dict(records[i]); forged[target_col] += " tampered"
-            tamp_rej += int(not verify_merkle_proof(hash_record(forged, csv_cols, fn), proof, root, fn))
-        avg_steps = steps / samples
-        out[name] = {"samples": samples, "auth_ok": auth_ok, "tamp_rej": tamp_rej,
-                     "steps": round(avg_steps, 2), "bytes": round(avg_steps * 32, 1)}
-    return out
-
-def verify_evidence_package(pkg) -> bool:
-    """Verify a package using only its own contents: record + salt -> leaf -> proof -> on-chain root."""
-    fn = HASH_FUNCS[pkg["algorithm"]]
-    rec = dict(pkg["record"]); rec["salt_hex"] = pkg["salt_hex"]
-    leaf = hash_record(rec, pkg["columns"], fn)
-    proof = [(p["side"], p["hash"]) for p in pkg["merkle_proof"]]
-    root = bytes.fromhex(pkg["onchain"]["merkle_root"].removeprefix("0x"))
-    return verify_merkle_proof(leaf, proof, root, fn)
-
-def build_evidence_package(ing, sealed, contract, hash_name, idx):
-    key, fn = ANCHORED[hash_name], HASH_FUNCS[hash_name]
-    batch = sealed[key]
-    rec, csv_cols = ing["records"][idx], ing["csv_cols"]
-    proof = generate_merkle_proof(batch["tree"], idx)
-    root, cnt, ts_chain, submitter = contract.functions.getBatch(batch["batch_id"]).call()
-    pkg = {
-        "algorithm": hash_name,
-        "record_index": idx,
-        "columns": csv_cols,
-        "record": {c: rec[c] for c in csv_cols},
-        "salt_hex": rec["salt_hex"],
-        "leaf_hash": "0x" + hash_record(rec, csv_cols, fn).hex(),
-        "merkle_proof": [{"side": side, "hash": h} for side, h in proof],
-        "onchain": {
-            "batch_id": batch["batch_id"],
-            "merkle_root": "0x" + bytes(root).hex(),
-            "record_count": cnt,
-            "anchored_at_utc": datetime.fromtimestamp(ts_chain, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-            "submitter": submitter,
-            "tx_hash": batch["tx_hash"],
-            "contract_address": contract.address,
-        },
-    }
-    pkg["self_check_passed"] = verify_evidence_package(pkg)
-    return pkg
-
-# ==============================================================================
-# NAVIGATION & SESSION STATE INITIALIZATION
-# ==============================================================================
-if "active_step_idx" not in st.session_state:
-    st.session_state["active_step_idx"] = 0
-
-if "attack_history" not in st.session_state:
-    st.session_state["attack_history"] = []
-
-if "t3_control_runs" not in st.session_state:
-    st.session_state["t3_control_runs"] = []
-
-if "t4_proof_runs" not in st.session_state:
-    st.session_state["t4_proof_runs"] = []
-
 def go_to_step(step_index: int):
     st.session_state["active_step_idx"] = step_index
 
@@ -1262,6 +1164,8 @@ if selected_step == STEP_LABELS[0]:
                 st.session_state.pop("t5_suite", None)
                 st.session_state.pop("t5_bench", None)
                 st.session_state.pop("t5_sec", None)
+                st.session_state.pop("t5_forensic", None)
+                st.session_state.pop("t5_immutability", None)
                 st.session_state["t3_control_runs"] = []
                 st.session_state["t4_proof_runs"] = []
                 st.success(f"Ingested **{len(records):,}** of **{total_rows:,}** records and computed all 3 cryptographic digests & Merkle roots! Target column: **`{target_col}`**")
@@ -1568,7 +1472,9 @@ elif selected_step == STEP_LABELS[2]:
 
             high_similarity_alert = is_attack and (sim_pct >= 90.0)
 
-            # Measure full-batch hash generation separately for a fair comparison.
+            # Measure actual full-batch hash generation separately for this Step 3 run.
+            # The intervals include each algorithm's hash construction (and Merkle
+            # construction where applicable), but exclude blockchain reads/root comparison.
             # SHA-256 uses its chained-entry + Merkle construction; Keccak-256 and
             # BLAKE3 use the same salted-record Merkle-tree pipeline.
             t_sha_hash = time.perf_counter()
@@ -1613,6 +1519,11 @@ elif selected_step == STEP_LABELS[2]:
                 "sim_pct": sim_pct,
                 "closest_ref": closest_ref,
                 "high_sim_alert": high_similarity_alert,
+                "hash_generation_ms": {
+                    "sha256": round(sha_hash_ms, 4),
+                    "keccak256": round(k_hash_ms, 4),
+                    "blake3": round(b_hash_ms, 4),
+                },
                 "sha": {
                     "tampered": res_sha["tampered"],
                     "reasons": res_sha["reasons"],
@@ -1700,6 +1611,7 @@ elif selected_step == STEP_LABELS[2]:
                         st.markdown("- **Attack Type Detected:** `Authentic (No Tampering)`")
                         st.markdown(f"- **Similar Record Index:** `#{res['target_idx']}` (`100.00%`)")
 
+                    st.markdown(f"- **Hash Generation Time:** `{res['hash_generation_ms']['sha256']:.4f} ms`")
                     st.markdown(f"- **Audit Latency:** `{res['sha']['t_ms']:.2f} ms`")
                     if res["sha"]["reasons"]:
                         st.caption(f"SQL/Chain Flags: `{res['sha']['reasons']}`")
@@ -1727,6 +1639,7 @@ elif selected_step == STEP_LABELS[2]:
                         st.markdown("- **Attack Type Detected:** `Authentic (No Tampering)`")
                         st.markdown(f"- **Similar Record Index:** `#{res['target_idx']}` (`100.00%`)")
 
+                    st.markdown(f"- **Hash Generation Time:** `{res['hash_generation_ms']['keccak256']:.4f} ms`")
                     st.markdown(f"- **Audit Latency:** `{res['keccak']['t_ms']:.2f} ms`")
                     st.code(f"On-Chain:  {res['keccak']['onchain_root'][:22]}...\nCandidate: {res['keccak']['cand_root'][:22]}...", language="text")
 
@@ -1747,6 +1660,7 @@ elif selected_step == STEP_LABELS[2]:
                         st.markdown("- **Attack Type Detected:** `Authentic (No Tampering)`")
                         st.markdown(f"- **Similar Record Index:** `#{res['target_idx']}` (`100.00%`)")
 
+                    st.markdown(f"- **Hash Generation Time:** `{res['hash_generation_ms']['blake3']:.4f} ms`")
                     st.markdown(f"- **Audit Latency:** `{res['blake3']['t_ms']:.2f} ms`")
                     st.code(f"On-Chain:  {res['blake3']['onchain_root'][:22]}...\nCandidate: {res['blake3']['cand_root'][:22]}...", language="text")
 
@@ -1953,7 +1867,7 @@ elif selected_step == STEP_LABELS[3]:
 # STEP 5: EVALUATION (FYP SECTION 4.10) — FULLY DATA-DRIVEN
 # ------------------------------------------------------------------------------
 elif selected_step == STEP_LABELS[4]:
-    st.subheader("Step 5: Evaluation (FYP Section 4.10)")
+    st.subheader("Step 5: Evaluation ")
     if "ingested" not in st.session_state or "sealed" not in st.session_state:
         st.warning("⬅️ Complete **Step 1** and **Step 2** first.")
     else:
@@ -1968,11 +1882,11 @@ elif selected_step == STEP_LABELS[4]:
         # ---------- Manual-test-only evaluation ----------
         # Step 5 must never launch attacks or benchmarks automatically.
         # It only reads test records created by the user's actions in Steps 3 and 4.
-        st.caption("Evaluation updates automatically from your actual Step 3 and Step 4 test runs. No attacks or benchmarks are launched from this page. Results reset when you re-ingest and re-anchor.")
+       
         suite_rows = []
         bench_rows = []
 
-        # ---------- Collect evaluation events for sections 1 and 2 ----------
+        # ---------- Collect events for sections 1 and 2 ----------
         # Keep each test source separate so users can see exactly where results came from.
         events = {name: [] for name, *_ in SYSTEMS}  # combined (truth_tampered, flagged) events
         source_counts = {name: {"Step 3 Attack": 0, "Step 3 Normal Control": 0,
@@ -2038,28 +1952,12 @@ elif selected_step == STEP_LABELS[4]:
         avg_attack_hash_ms = sum(attack_hash_times) / len(attack_hash_times) if attack_hash_times else None
         avg_attack_verify_ms = sum(attack_verify_times) / len(attack_verify_times) if attack_verify_times else None
 
-        # ---------- Headline metrics ----------
-        m1, m2, m3, m4, m5 = st.columns(5)
-        b = conf["BLAKE3"]
-        m1.metric(
-            "BLAKE3 Accuracy",
-            f"{b['Accuracy %']:.1f}%" if b["Accuracy %"] is not None else "Pending Test",
-            f"{b['Total']} tests" if b["Total"] else "No evaluation runs yet"
-        )
-        m2.metric(
-            "BLAKE3 Detection Rate",
-            f"{b['Detection %']:.1f}%" if b["Detection %"] is not None else "Pending Test"
-        )
-        m3.metric("Hash Time (full N)", f"{avg_attack_hash_ms:.2f} ms" if avg_attack_hash_ms is not None else "—",
-                  "Average of manual Step 3 attacks" if avg_attack_hash_ms is not None else "Run a Step 3 attack")
-        m4.metric("Verification Time", f"{avg_attack_verify_ms:.2f} ms" if avg_attack_verify_ms is not None else "—",
-                  "Average of manual Step 3 audits" if avg_attack_verify_ms is not None else "Run a Step 3 attack")
+        # ---------- Supporting storage metrics (used in section 5) ----------
         stored_bytes = sum(STORED_RECORD_FIELDS.values())
         raw_bytes = ing["raw_csv_bytes"]
         srr = (raw_bytes - stored_bytes) / max(raw_bytes, 1) * 100
-        m5.metric("SRR", f"{srr:.2f}%", f"{raw_bytes:,} B → {stored_bytes} B")
 
-        # ---------- 1. Integrity verification accuracy ----------
+        # ---------- Section 1 ----------
         st.markdown("### 1. Integrity Verification Accuracy")
         acc_df = pd.DataFrame(conf).T[["TP", "TN", "FP", "FN", "Accuracy %", "Detection %"]]
         # Show an explicit pending state when a system has no evaluation events.
@@ -2095,7 +1993,7 @@ elif selected_step == STEP_LABELS[4]:
             st.info("Pending Test — perform an actual manual test in Step 3 or verify a proof in Step 4 to generate evaluation results.")
         st.caption("Accuracy = (TP+TN)/(TP+TN+FP+FN). Only manually executed Step 3 and Step 4 tests are included; test sources are shown separately above.")
 
-        # ---------- 2. Tampering detection rate ----------
+        # ---------- Section 2 ----------
         st.markdown("### 2. Tampering Detection Rate by Modification Vector")
         if vec_stats:
             rows, chart = [], {}
@@ -2112,42 +2010,36 @@ elif selected_step == STEP_LABELS[4]:
         else:
             st.info("Pending Test — perform an actual attack simulation in Step 3 to evaluate tampering detection.")
 
-        # ---------- 3. Hash generation time / 4. Integrity verification time ----------
-        # Show BLAKE3 timing from the actual attack audit; do not require a dataset benchmark.
+        # ---------- Section 3: hash generation timing from Step 1 ingestion & hashing ----------
+        # These measurements are captured when the user clicks the Step 1 hashing button.
+        # They are independent of Step 3 attack simulations.
         st.markdown("### 3. Hash Generation Time (SHA-256, Keccak-256 & BLAKE3)")
-        if attack_hash_times:
-            run_count = len(attack_hash_times)
-            timing_data = {
-                "SHA-256 hashing + Merkle-root construction (ms)": attack_sha_hash_times,
-                "Keccak-256 hashing + Merkle-root construction (ms)": attack_keccak_hash_times,
-                "BLAKE3 hashing + Merkle-root construction (ms)": attack_hash_times,
-            }
-            # Keep rows aligned by attack run; older session records without the new
-            # per-algorithm timing fields are omitted from the comparison chart.
-            comparable_rows = [h for h in attack_timing_rows
-                               if h.get("sha256_hash_ms") is not None
-                               and h.get("keccak256_hash_ms") is not None]
-            if comparable_rows:
-                timing_df = pd.DataFrame({
-                    "Attack Run": [f"Run {i + 1}" for i in range(len(comparable_rows))],
-                    "SHA-256 (ms)": [float(h["sha256_hash_ms"]) for h in comparable_rows],
-                    "Keccak-256 (ms)": [float(h["keccak256_hash_ms"]) for h in comparable_rows],
-                    "BLAKE3 (ms)": [float(h["blake3_hash_ms"]) for h in comparable_rows],
-                }).set_index("Attack Run")
-                st.line_chart(timing_df, height=240)
-                avg_sha = timing_df["SHA-256 (ms)"].mean()
-                avg_keccak = timing_df["Keccak-256 (ms)"].mean()
-                avg_blake3 = timing_df["BLAKE3 (ms)"].mean()
-                st.caption(
-                    f"Based on {len(comparable_rows)} manually executed Step 3 attack audit(s). "
-                    f"Average hash-generation time: SHA-256 {avg_sha:.4f} ms; "
-                    f"Keccak-256 {avg_keccak:.4f} ms; BLAKE3 {avg_blake3:.4f} ms. "
-                    "Each measurement covers full-batch hash generation and Merkle-root construction."
-                )
-            else:
-                st.caption("New Step 3 attack runs are required to populate all three algorithm timings.")
+        step1_timings = ing.get("timings", {})
+        timing_values = {
+            "SHA-256": step1_timings.get("sha_ms"),
+            "Keccak-256": step1_timings.get("k_ms"),
+            "BLAKE3": step1_timings.get("b_ms"),
+        }
+        timing_rows = []
+        for algorithm, value in timing_values.items():
+            timing_rows.append({
+                "Algorithm": algorithm,
+                "Hash Generation Time (ms)": f"{float(value):.4f}" if value is not None else "Pending Test",
+            })
+        st.dataframe(pd.DataFrame(timing_rows), use_container_width=True, hide_index=True)
+        if all(value is not None for value in timing_values.values()):
+            timing_chart_df = pd.DataFrame({
+                "Algorithm": list(timing_values.keys()),
+                "Hash Generation Time (ms)": [float(v) for v in timing_values.values()],
+            }).set_index("Algorithm")
+            st.bar_chart(timing_chart_df, height=220)
+            st.caption(
+                "Measured during the actual Step 1 Ingest & Compute Hashes operation. "
+                "Each value includes the algorithm's full-batch record hashing and Merkle-tree construction; "
+                "it does not depend on Step 3 attack simulations."
+            )
         else:
-            st.caption("Pending Test — perform an actual Step 3 attack to record hash-generation times.")
+            st.caption("Pending Test — complete the Step 1 hashing operation to record the three algorithm timings.")
 
         st.markdown("### 4. Integrity Verification Time")
         if attack_verify_times:
@@ -2160,10 +2052,10 @@ elif selected_step == STEP_LABELS[4]:
         else:
             st.caption("Pending Test — perform an actual Step 3 attack to record verification time.")
 
-        # CPU/memory are not measured by the manual attack handler. Keep the metrics
-        # pending unless a benchmark has explicitly populated the measurements.
-        st.markdown("### 5. Resource Consumption and Storage Footprint")
+        # CPU/memory are not measured by the manual attack handler. Keep this section
+        # out of the way unless a benchmark has explicitly populated the measurements.
         bdf = pd.DataFrame(bench_rows) if bench_rows else None
+        st.markdown("### 5. Resource Consumption and Storage Footprint Reduction Ratio (SRR)")
         if bdf is not None and not bdf.empty:
             cc1, cc2 = st.columns(2)
             with cc1:
@@ -2176,23 +2068,36 @@ elif selected_step == STEP_LABELS[4]:
                     st.line_chart(bdf[["mem_hash_mb", "mem_verify_mb"]].rename(columns={"mem_hash_mb": "Hashing", "mem_verify_mb": "Verification"}), height=220)
             st.caption("CPU is process-wide (includes Streamlit); memory is peak Python allocation via tracemalloc.")
 
-        # ---------- Storage footprint ratio (included in section 5) ----------
+        # ---------- SRR subsection under section 5 ----------
         st.markdown("#### Storage Footprint Reduction Ratio (SRR)")
-        s1, s2 = st.columns([1, 1.2])
+        st.caption("Compare the storage footprint of all three 256-bit hash algorithms. "
+                   "Each digest is 32 bytes; the same batch metadata fields are included for a fair comparison.")
+        s1, s2 = st.columns([1, 1.35])
         with s1:
             st.dataframe(pd.DataFrame(
-                [{"Stored on-chain": k, "Bytes": v} for k, v in STORED_RECORD_FIELDS.items()]
-                + [{"Stored on-chain": "TOTAL", "Bytes": stored_bytes}]), use_container_width=True, hide_index=True)
-            st.caption("SRR = (Original − Stored) / Original × 100%")
+                [{"Stored data": k, "Bytes": v} for k, v in STORED_RECORD_FIELDS.items()]
+                + [{"Stored data": "TOTAL (per algorithm)", "Bytes": stored_bytes}]),
+                use_container_width=True, hide_index=True)
+            st.caption("SRR = (Original log size − Stored footprint) / Original log size × 100%")
         with s2:
-            if bdf is not None:
-                srr_df = pd.DataFrame({"SRR %": ((bdf["raw_bytes"] - stored_bytes) / bdf["raw_bytes"] * 100).round(4)})
-                st.bar_chart(srr_df, height=220)
-            else:
-                st.metric("SRR at current N", f"{srr:.4f}%")
+            srr_algorithms = ["SHA-256", "Keccak-256", "BLAKE3"]
+            srr_comparison = pd.DataFrame([
+                {
+                    "Algorithm": algorithm,
+                    "Digest Size (bytes)": 32,
+                    "Metadata + Digest (bytes)": stored_bytes,
+                    "Original Log Size (bytes)": raw_bytes,
+                    "SRR (%)": round((raw_bytes - stored_bytes) / max(raw_bytes, 1) * 100, 4),
+                }
+                for algorithm in srr_algorithms
+            ])
+            st.dataframe(srr_comparison, use_container_width=True, hide_index=True)
+        st.info("SHA-256, Keccak-256 and BLAKE3 all produce 256-bit (32-byte) digests. "
+                "With identical metadata and storage fields, their calculated SRR is expected to be the same. "
+                "This comparison measures digest-plus-metadata storage, not the algorithms' internal memory usage.")
 
         # ---------- 4.11 Security comparison ----------
-        st.markdown("### 4.11 Security Comparison")
+        st.markdown("### Security Comparison")
         hash_names = list(HASH_FUNCS.keys())
         systems = [CENTRAL] + list(ANCHORED.keys())
         bits_map = {nm: digest_bits(fn) for nm, fn in HASH_FUNCS.items()}
@@ -2316,41 +2221,38 @@ elif selected_step == STEP_LABELS[4]:
                 "edge_cases": edge_rows,
             }
 
-        # ---------- Blockchain immutability (separate security check) ----------
+        # ---------- Blockchain immutability ----------
         st.markdown("### Blockchain Immutability")
-        st.caption("Checks whether anchored records can be overwritten or forged through the smart contract.")
+        st.caption("Can anyone change, overwrite or forge what was anchored? The tests below run against the deployed LogRegistry contract.")
 
-        if st.button("🧾 Run Blockchain Immutability Test", type="primary", use_container_width=True, key="t5_run_immutability"):
-            with st.spinner("Testing smart-contract write protection..."):
+        if st.button("🧾 Run Blockchain Immutability Tests", type="primary", use_container_width=True, key="t5_run_immutability"):
+            with st.spinner("Testing whether anchored blockchain records can be changed or forged..."):
                 st.session_state["t5_immutability"] = {
                     "sig": sig,
-                    "results": run_immutability_tests(contract, s, owner, attacker_account, n_records),
+                    "immutability": run_immutability_tests(contract, s, owner, attacker_account, n_records),
                 }
-
-        imm_test = st.session_state.get("t5_immutability")
-        imm_test = imm_test if imm_test and imm_test.get("sig") == sig else None
+        imm_state = st.session_state.get("t5_immutability")
+        imm_state = imm_state if imm_state and imm_state.get("sig") == sig else None
         imm_report = None
+
         mut_fns = mutating_functions(contract)
         risky = [f for f in mut_fns if f.lower().startswith(("update", "delete", "remove", "set", "clear", "reset", "edit"))]
-        st.markdown(
-            f"**Contract write surface (read from the ABI):** state-changing functions = `{', '.join(mut_fns) or 'none'}`. "
-            + ("⚠️ Update/delete-style functions found: " + ", ".join(risky)
-               if risky else "No update or delete function exists, so anchored data cannot be edited or removed.")
-        )
-        if imm_test is not None:
-            imm_df = pd.DataFrame(imm_test["results"])
+        st.markdown(f"**Contract write surface (read from the ABI):** state-changing functions = `{', '.join(mut_fns) or 'none'}`. "
+                    + ("⚠️ Update/delete-style functions found: " + ", ".join(risky) if risky
+                       else "No update or delete function exists, so anchored data cannot be edited or removed."))
+
+        if imm_state is None:
+            st.info("Pending Test — click Run Blockchain Immutability Tests to check the contract's write protection.")
+        else:
+            imm_df = pd.DataFrame(imm_state["immutability"])
             passed, total = int(imm_df["Pass"].sum()), len(imm_df)
-            st.metric("Immutability tests passed", f"{passed}/{total}",
-                      delta="all attacks blocked" if passed == total else "some attacks succeeded",
-                      delta_color="normal" if passed == total else "inverse")
+            st.metric("Immutability tests passed", f"{passed}/{total}", delta="all attacks blocked" if passed == total else "some attacks succeeded", delta_color="normal" if passed == total else "inverse")
             imm_show = imm_df.copy()
             imm_show["Pass"] = imm_show["Pass"].map({True: "✅", False: "❌"})
             i1, i2 = st.columns([1.6, 1])
             i1.dataframe(imm_show, use_container_width=True, hide_index=True)
             i2.bar_chart((imm_df.groupby("System")["Pass"].mean() * 100).to_frame("Pass %"), height=200)
-            imm_report = imm_test["results"]
-        else:
-            st.info("Pending Test — run the blockchain immutability test to view results.")
+            imm_report = imm_state["immutability"]
 
         # ---------- Export ----------
         st.markdown("### 📥 Export")
@@ -2360,7 +2262,15 @@ elif selected_step == STEP_LABELS[4]:
             "accuracy": {k: {kk: (None if vv is None else round(vv, 3)) for kk, vv in v.items()} for k, v in conf.items()},
             "detection_by_vector": {f"{v}|{n}": f"{c}/{t}" for (v, n), (c, t) in vec_stats.items()},
             "benchmark": bench_rows,
-            "srr": {"original_bytes": raw_bytes, "stored_bytes": stored_bytes, "srr_pct": round(srr, 4)},
+            "srr": {
+                "original_bytes": raw_bytes,
+                "stored_bytes_per_algorithm": stored_bytes,
+                "algorithms": {
+                    name: {"digest_bytes": 32, "stored_bytes": stored_bytes,
+                           "srr_pct": round((raw_bytes - stored_bytes) / max(raw_bytes, 1) * 100, 4)}
+                    for name in ("SHA-256", "Keccak-256", "BLAKE3")
+                },
+            },
             "security_comparison": sec_report,
             "blockchain_immutability": imm_report,
         }
