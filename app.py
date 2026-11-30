@@ -14,10 +14,6 @@ try:
 except ImportError:
     psutil = None
 
-# Initialize session state variables
-if "attack_history" not in st.session_state:
-    st.session_state.attack_history = []
-    
 # ==============================================================================
 # PAGE CONFIGURATION
 # ==============================================================================
@@ -25,10 +21,25 @@ st.set_page_config(
     page_title="Blockchain Log Integrity Verification System",
     page_icon="🛡️",
     layout="wide"
-    
 )
-if "attack_history" not in st.session_state:
-    st.session_state["attack_history"] = []
+
+# =============================================================================
+# SESSION STATE DEFAULTS
+# Initialize these before any sidebar, navigation, or page code reads them.
+# Streamlit may create a fresh session after a refresh or app restart.
+# =============================================================================
+SESSION_STATE_DEFAULTS = {
+    "active_step_idx": 0,
+    "attack_history": [],
+    "t4_proof_runs": [],
+    "t3_control_runs": [],
+}
+for _state_key, _default_value in SESSION_STATE_DEFAULTS.items():
+    if _state_key not in st.session_state:
+        # Use a fresh list for each session rather than sharing mutable defaults.
+        st.session_state[_state_key] = (
+            list(_default_value) if isinstance(_default_value, list) else _default_value
+        )
 
 # ==============================================================================
 # CORE CRYPTOGRAPHIC & PIPELINE FUNCTIONS (MODULES 1–5)
@@ -980,8 +991,8 @@ with st.sidebar:
         st.write(f"📄 File: `{st.session_state['dataset_name']}`")
     st.write("✅ Step 1: Ingested" if "ingested" in st.session_state else "⬜ Step 1: Pending Ingestion")
     st.write("✅ Step 2: Anchored On-Chain" if "sealed" in st.session_state else "⬜ Step 2: Pending Anchor")
-    st.write(f"📜 Session Attacks: **{len(st.session_state['attack_history'])}**")
-    st.write(f"🌲 Step 4 Proof Runs: **{len(st.session_state['t4_proof_runs'])}**")
+    st.write(f"📜 Session Attacks: **{len(st.session_state.get('attack_history', []))}**")
+    st.write(f"🌲 Step 4 Proof Runs: **{len(st.session_state.get('t4_proof_runs', []))}**")
     st.divider()
     st.markdown("### Active Hash Pipelines")
     st.markdown("- **SHA-256:** Centralized SQLite baseline chain\n- **Keccak-256:** 256-bit EVM-native sponge hash\n- **BLAKE3:** 256-bit parallel Merkle-tree hash")
@@ -1889,7 +1900,7 @@ elif selected_step == STEP_LABELS[4]:
         # ---------- Manual-test-only evaluation ----------
         # Step 5 must never launch attacks or benchmarks automatically.
         # It only reads test records created by the user's actions in Steps 3 and 4.
-      
+        
         suite_rows = []
         bench_rows = []
 
