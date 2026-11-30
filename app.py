@@ -595,7 +595,7 @@ def format_byte_size(num_bytes: int) -> str:
         return f"{num_bytes / 1024:.2f} KB ({num_bytes:,} B)"
     return f"{num_bytes / (1024 ** 2):.2f} MB ({num_bytes:,} B)"
 
-# --- Step 5 helpers (FYP Section 4.10) ---
+# --- Step 5 helpers ---
 STORED_RECORD_FIELDS = {
     "BLAKE3 hash (bytes32)": 32,
     "Log/batch identifier (uint256)": 32,
@@ -1964,7 +1964,7 @@ elif selected_step == STEP_LABELS[3]:
 # STEP 5: EVALUATION (FYP SECTION 4.10) — FULLY DATA-DRIVEN
 # ------------------------------------------------------------------------------
 elif selected_step == STEP_LABELS[4]:
-    st.subheader("Step 5: Evaluation (FYP Section 4.10)")
+    st.subheader("Step 5: Evaluation ")
     if "ingested" not in st.session_state or "sealed" not in st.session_state:
         st.warning("⬅️ Complete **Step 1** and **Step 2** first.")
     else:
