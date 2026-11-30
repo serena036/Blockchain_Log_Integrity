@@ -595,7 +595,7 @@ def format_byte_size(num_bytes: int) -> str:
         return f"{num_bytes / 1024:.2f} KB ({num_bytes:,} B)"
     return f"{num_bytes / (1024 ** 2):.2f} MB ({num_bytes:,} B)"
 
-# --- Step 5 helpers ---
+# --- Step 5 helpers (FYP Section 4.10) ---
 STORED_RECORD_FIELDS = {
     "BLAKE3 hash (bytes32)": 32,
     "Log/batch identifier (uint256)": 32,
@@ -2049,26 +2049,10 @@ elif selected_step == STEP_LABELS[4]:
         avg_attack_hash_ms = sum(attack_hash_times) / len(attack_hash_times) if attack_hash_times else None
         avg_attack_verify_ms = sum(attack_verify_times) / len(attack_verify_times) if attack_verify_times else None
 
-        # ---------- Headline metrics ----------
-        m1, m2, m3, m4, m5 = st.columns(5)
-        b = conf["BLAKE3"]
-        m1.metric(
-            "BLAKE3 Accuracy",
-            f"{b['Accuracy %']:.1f}%" if b["Accuracy %"] is not None else "Pending Test",
-            f"{b['Total']} tests" if b["Total"] else "No evaluation runs yet"
-        )
-        m2.metric(
-            "BLAKE3 Detection Rate",
-            f"{b['Detection %']:.1f}%" if b["Detection %"] is not None else "Pending Test"
-        )
-        m3.metric("Hash Time (full N)", f"{avg_attack_hash_ms:.2f} ms" if avg_attack_hash_ms is not None else "—",
-                  "Average of manual Step 3 attacks" if avg_attack_hash_ms is not None else "Run a Step 3 attack")
-        m4.metric("Verification Time", f"{avg_attack_verify_ms:.2f} ms" if avg_attack_verify_ms is not None else "—",
-                  "Average of manual Step 3 audits" if avg_attack_verify_ms is not None else "Run a Step 3 attack")
+        # ---------- Supporting storage metrics (used in section 4.10.5) ----------
         stored_bytes = sum(STORED_RECORD_FIELDS.values())
         raw_bytes = ing["raw_csv_bytes"]
         srr = (raw_bytes - stored_bytes) / max(raw_bytes, 1) * 100
-        m5.metric("SRR", f"{srr:.2f}%", f"{raw_bytes:,} B → {stored_bytes} B")
 
         # ---------- 4.10.1 ----------
         st.markdown("### 4.10.1 Integrity Verification Accuracy")
@@ -2123,42 +2107,36 @@ elif selected_step == STEP_LABELS[4]:
         else:
             st.info("Pending Test — perform an actual attack simulation in Step 3 to evaluate tampering detection.")
 
-        # ---------- 4.10.3 / 4.10.4: manual Step 3 timing ----------
-        # Show BLAKE3 timing from the actual attack audit; do not require a dataset benchmark.
+        # ---------- 4.10.3: hash generation timing from Step 1 ingestion & hashing ----------
+        # These measurements are captured when the user clicks the Step 1 hashing button.
+        # They are independent of Step 3 attack simulations.
         st.markdown("### 4.10.3 Hash Generation Time (SHA-256, Keccak-256 & BLAKE3)")
-        if attack_hash_times:
-            run_count = len(attack_hash_times)
-            timing_data = {
-                "SHA-256 hashing + Merkle-root construction (ms)": attack_sha_hash_times,
-                "Keccak-256 hashing + Merkle-root construction (ms)": attack_keccak_hash_times,
-                "BLAKE3 hashing + Merkle-root construction (ms)": attack_hash_times,
-            }
-            # Keep rows aligned by attack run; older session records without the new
-            # per-algorithm timing fields are omitted from the comparison chart.
-            comparable_rows = [h for h in attack_timing_rows
-                               if h.get("sha256_hash_ms") is not None
-                               and h.get("keccak256_hash_ms") is not None]
-            if comparable_rows:
-                timing_df = pd.DataFrame({
-                    "Attack Run": [f"Run {i + 1}" for i in range(len(comparable_rows))],
-                    "SHA-256 (ms)": [float(h["sha256_hash_ms"]) for h in comparable_rows],
-                    "Keccak-256 (ms)": [float(h["keccak256_hash_ms"]) for h in comparable_rows],
-                    "BLAKE3 (ms)": [float(h["blake3_hash_ms"]) for h in comparable_rows],
-                }).set_index("Attack Run")
-                st.line_chart(timing_df, height=240)
-                avg_sha = timing_df["SHA-256 (ms)"].mean()
-                avg_keccak = timing_df["Keccak-256 (ms)"].mean()
-                avg_blake3 = timing_df["BLAKE3 (ms)"].mean()
-                st.caption(
-                    f"Based on {len(comparable_rows)} manually executed Step 3 attack audit(s). "
-                    f"Average hash-generation time: SHA-256 {avg_sha:.4f} ms; "
-                    f"Keccak-256 {avg_keccak:.4f} ms; BLAKE3 {avg_blake3:.4f} ms. "
-                    "Each measurement covers full-batch hash generation and Merkle-root construction."
-                )
-            else:
-                st.caption("New Step 3 attack runs are required to populate all three algorithm timings.")
+        step1_timings = ing.get("timings", {})
+        timing_values = {
+            "SHA-256": step1_timings.get("sha_ms"),
+            "Keccak-256": step1_timings.get("k_ms"),
+            "BLAKE3": step1_timings.get("b_ms"),
+        }
+        timing_rows = []
+        for algorithm, value in timing_values.items():
+            timing_rows.append({
+                "Algorithm": algorithm,
+                "Hash Generation Time (ms)": f"{float(value):.4f}" if value is not None else "Pending Test",
+            })
+        st.dataframe(pd.DataFrame(timing_rows), use_container_width=True, hide_index=True)
+        if all(value is not None for value in timing_values.values()):
+            timing_chart_df = pd.DataFrame({
+                "Algorithm": list(timing_values.keys()),
+                "Hash Generation Time (ms)": [float(v) for v in timing_values.values()],
+            }).set_index("Algorithm")
+            st.bar_chart(timing_chart_df, height=220)
+            st.caption(
+                "Measured during the actual Step 1 Ingest & Compute Hashes operation. "
+                "Each value includes the algorithm's full-batch record hashing and Merkle-tree construction; "
+                "it does not depend on Step 3 attack simulations."
+            )
         else:
-            st.caption("Pending Test — perform an actual Step 3 attack to record hash-generation times.")
+            st.caption("Pending Test — complete the Step 1 hashing operation to record the three algorithm timings.")
 
         st.markdown("### 4.10.4 Integrity Verification Time")
         if attack_verify_times:
