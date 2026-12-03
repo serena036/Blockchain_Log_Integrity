@@ -1570,9 +1570,9 @@ elif selected_step == STEP_LABELS[2]:
                     "baseline_sha256_status": "TAMPERED" if res_sha["tampered"] else "AUTHENTIC",
                     "blockchain1_keccak256_status": "TAMPERED" if k_tampered else "AUTHENTIC",
                     "blockchain2_blake3_status": "TAMPERED" if b_tampered else "AUTHENTIC",
-                    "sha256_latency_ms": round(res_sha["t_ms"], 2),
+                    "sha256_latency_ms": round(res_sha["t_ms"], 4),
                     "sha256_hash_ms": round(sha_hash_ms, 4),
-                    "keccak256_latency_ms": round(k_audit_ms, 2),
+                    "keccak256_latency_ms": round(k_audit_ms, 4),
                     "keccak256_hash_ms": round(k_hash_ms, 4),
                     "blake3_hash_ms": round(b_hash_ms, 4),
                     "blake3_latency_ms": round(b_audit_ms, 4),
@@ -1587,9 +1587,9 @@ elif selected_step == STEP_LABELS[2]:
                     "sha_false_positive": res_sha["tampered"],
                     "keccak_false_positive": k_tampered,
                     "blake3_false_positive": b_tampered,
-                    "sha256_latency_ms": round(res_sha["t_ms"], 2),
-                    "keccak256_latency_ms": round(k_audit_ms, 2),
-                    "blake3_latency_ms": round(b_audit_ms, 2)
+                    "sha256_latency_ms": round(res_sha["t_ms"], 4),
+                    "keccak256_latency_ms": round(k_audit_ms, 4),
+                    "blake3_latency_ms": round(b_audit_ms, 4)
                 })
 
         # ----------------------------------------------------------------------
@@ -1875,7 +1875,7 @@ elif selected_step == STEP_LABELS[3]:
 # STEP 5: EVALUATION (FYP SECTION 4.10) — FULLY DATA-DRIVEN
 # ------------------------------------------------------------------------------
 elif selected_step == STEP_LABELS[4]:
-    st.subheader("Step 5: Evaluation ")
+    st.subheader("Step 5: Evaluation (FYP Section 4.10)")
     if "ingested" not in st.session_state or "sealed" not in st.session_state:
         st.warning("⬅️ Complete **Step 1** and **Step 2** first.")
     else:
@@ -1890,7 +1890,7 @@ elif selected_step == STEP_LABELS[4]:
         # ---------- Manual-test-only evaluation ----------
         # Step 5 must never launch attacks or benchmarks automatically.
         # It only reads test records created by the user's actions in Steps 3 and 4.
-        
+        st.caption("Evaluation updates automatically from your actual Step 3 and Step 4 test runs. No attacks or benchmarks are launched from this page. Results reset when you re-ingest and re-anchor.")
         suite_rows = []
         saved_benchmark = st.session_state.get("t5_bench")
         bench_rows = (saved_benchmark.get("rows", [])
@@ -1948,10 +1948,10 @@ elif selected_step == STEP_LABELS[4]:
             if source_counts[system_name]["Step 3 Attack"] == 0:
                 conf[system_name]["Accuracy %"] = None
                 conf[system_name]["Detection %"] = None
-        # Timing metrics come from real manual Step 3 attack audits.
-        # Hash Time measures BLAKE3 hashing + Merkle-root construction over the
-        # full current batch; Verification Time measures the complete audit path
-        # (on-chain root query + hashing + root comparison).
+        # Timing metrics come only from real, manually executed Step 3 audits.
+        # Hash-generation timings are kept separate from complete verification-audit
+        # timings. Verification includes recomputing the candidate integrity value,
+        # retrieving the trusted reference (where applicable), and comparing results.
         attack_timing_rows = [h for h in history if h.get("data_mode") in ("Plaintext", "SHA-256 Hash", "Keccak-256 Hash", "BLAKE3 Hash")
                               and h.get("blake3_hash_ms") is not None
                               and h.get("blake3_latency_ms") is not None]
@@ -1961,6 +1961,18 @@ elif selected_step == STEP_LABELS[4]:
         attack_verify_times = [float(h["blake3_latency_ms"]) for h in attack_timing_rows]
         avg_attack_hash_ms = sum(attack_hash_times) / len(attack_hash_times) if attack_hash_times else None
         avg_attack_verify_ms = sum(attack_verify_times) / len(attack_verify_times) if attack_verify_times else None
+
+        # Include manually executed normal-control audits as well as attacks in
+        # verification-time measurements: verification work occurs in both cases.
+        verification_samples = {
+            "SHA-256": [float(r["sha256_latency_ms"]) for r in history + control_runs if r.get("sha256_latency_ms") is not None],
+            "Keccak-256": [float(r["keccak256_latency_ms"]) for r in history + control_runs if r.get("keccak256_latency_ms") is not None],
+            "BLAKE3": [float(r["blake3_latency_ms"]) for r in history + control_runs if r.get("blake3_latency_ms") is not None],
+        }
+        verification_averages = {
+            name: (sum(values) / len(values) if values else None)
+            for name, values in verification_samples.items()
+        }
 
         # ---------- Supporting storage metrics (used in section 5) ----------
         stored_bytes = sum(STORED_RECORD_FIELDS.values())
@@ -2051,16 +2063,33 @@ elif selected_step == STEP_LABELS[4]:
         else:
             st.caption("Pending Test — complete the Step 1 hashing operation to record the three algorithm timings.")
 
-        st.markdown("### 4. Integrity Verification Time")
-        if attack_verify_times:
-            verify_df = pd.DataFrame({
-                "Attack Run": [f"Run {i + 1}" for i in range(len(attack_verify_times))],
-                "BLAKE3 verification audit (ms)": attack_verify_times,
-            }).set_index("Attack Run")
-            st.line_chart(verify_df, height=220)
-            st.caption(f"Based on {len(attack_verify_times)} manually executed Step 3 audit(s); average: {avg_attack_verify_ms:.4f} ms.")
+        st.markdown("### 4. Integrity Verification Time (SHA-256, Keccak-256 & BLAKE3)")
+        verify_rows = []
+        for algorithm, values in verification_samples.items():
+            average = verification_averages[algorithm]
+            verify_rows.append({
+                "Algorithm": algorithm,
+                "Verification Runs": len(values),
+                "Average Verification Time (ms)": f"{average:.4f}" if average is not None else "Pending Test",
+            })
+        st.dataframe(pd.DataFrame(verify_rows), use_container_width=True, hide_index=True)
+
+        if all(verification_averages[name] is not None for name in verification_averages):
+            verify_chart_df = pd.DataFrame({
+                "Algorithm": list(verification_averages.keys()),
+                "Average Verification Time (ms)": [verification_averages[name] for name in verification_averages],
+            }).set_index("Algorithm")
+            st.bar_chart(verify_chart_df, height=220)
+            run_counts = {len(values) for values in verification_samples.values()}
+            st.caption(
+                f"Measured from {sum(len(v) for v in verification_samples.values())} actual Step 3 audits "
+                f"(manual attacks and normal controls). Each algorithm uses the same audit runs. "
+                "SHA-256 verification checks its centralized chain and local anchor; Keccak-256 and "
+                "BLAKE3 verification rebuild their respective Merkle roots, retrieve the trusted "
+                "on-chain root, and compare the result."
+            )
         else:
-            st.caption("Pending Test — perform an actual Step 3 attack to record verification time.")
+            st.caption("Pending Test — perform a manual Step 3 attack or normal-control audit to record verification time for all three algorithms.")
 
         # Resource measurements are deliberately user-triggered, never run on page load.
         st.markdown("### 5. Resource Consumption and Storage Footprint Reduction Ratio (SRR)")
