@@ -2202,24 +2202,44 @@ elif selected_step == STEP_LABELS[4]:
                 if {"mem_hash_mb", "mem_verify_mb"}.issubset(bdf.columns):
                    st.markdown("**Peak Python Memory by Algorithm (MB)**")
 
-memory_columns = [
-    "sha_mem_hash_mb",
-    "sha_mem_verify_mb",
-    "k_mem_hash_mb",
-    "k_mem_verify_mb",
-    "b_mem_hash_mb",
-    "b_mem_verify_mb",
-]
 
-st.line_chart(
-    bdf.set_index("N")[memory_columns],
-    height=300
-)
-                    st.line_chart(bdf.set_index("N")[["mem_hash_mb", "mem_verify_mb"]].rename(columns={"mem_hash_mb": "Hashing", "mem_verify_mb": "Verification"}), height=220)
+            memory_columns = [
+                "sha_mem_hash_mb",
+                "sha_mem_verify_mb",
+                "k_mem_hash_mb",
+                "k_mem_verify_mb",
+                "b_mem_hash_mb",
+                "b_mem_verify_mb",
+            ]
+
+            memory_labels = {
+                "sha_mem_hash_mb": "SHA-256 Hashing",
+                "sha_mem_verify_mb": "SHA-256 Verification",
+                "k_mem_hash_mb": "Keccak-256 Hashing",
+                "k_mem_verify_mb": "Keccak-256 Verification",
+                "b_mem_hash_mb": "BLAKE3 Hashing",
+                "b_mem_verify_mb": "BLAKE3 Verification",
+            }
+
+            available_memory_columns = [
+                col for col in memory_columns if col in bdf.columns
+            ]
+
+            if available_memory_columns:
+                memory_chart = bdf.set_index("N")[available_memory_columns]
+                memory_chart = memory_chart.rename(columns=memory_labels)
+
+                st.markdown("**Peak Python Memory by Algorithm (MB)**")
+                st.line_chart(memory_chart, height=300)
+            else:
+                st.warning("Memory benchmark columns are unavailable.")
+
             st.dataframe(bdf, use_container_width=True, hide_index=True)
-            st.caption("CPU is process-wide (includes Streamlit); memory is peak Python allocation measured with tracemalloc. These are local application measurements, not blockchain-node resource measurements.")
-        else:
-            st.info("Pending Test — click Run CPU / Memory Benchmark to collect resource measurements. No values are assumed or generated automatically.")
+            st.caption(
+                "CPU is process-wide (includes Streamlit); memory is peak Python "
+                "allocation measured with tracemalloc. These are local application "
+                "measurements, not blockchain-node resource measurements."
+            )
 
         # ---------- SRR subsection under section 5 ----------
         st.markdown("#### Storage Footprint Reduction Ratio (SRR)")
