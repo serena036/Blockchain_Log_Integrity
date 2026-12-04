@@ -772,15 +772,7 @@ def run_scaling_benchmark(ing, contract, sealed, repeats=3, points=5):
                 "k_verify_ms": avg_ms(k_verify),
                 "b_verify_ms": avg_ms(b_verify),
 
-                # CPU usage
-                "sha_cpu_hash": cpu_percent_of(sha_hash, repeats),
-                "k_cpu_hash": cpu_percent_of(k_hash, repeats),
-                "b_cpu_hash": cpu_percent_of(b_hash, repeats),
-
-                "sha_cpu_verify": cpu_percent_of(sha_verify, repeats),
-                "k_cpu_verify": cpu_percent_of(k_verify, repeats),
-                "b_cpu_verify": cpu_percent_of(b_verify, repeats),
-
+                
                 # Memory usage
                 "sha_mem_hash_mb": peak_mem_mb(sha_hash),
                 "k_mem_hash_mb": peak_mem_mb(k_hash),
@@ -2189,58 +2181,43 @@ elif selected_step == STEP_LABELS[4]:
                 st.error(f"Resource benchmark failed: {exc}")
                 bench_rows = []
 
-        bdf = pd.DataFrame(bench_rows) if bench_rows else None
-        if bdf is not None and not bdf.empty:
-            cc1, cc2 = st.columns(2)
-            with cc1:
-                if psutil is not None and {"cpu_hash", "cpu_verify"}.issubset(bdf.columns):
-                    st.markdown("**BLAKE3 CPU Usage (hashing vs verification, %)**")
-                    st.line_chart(bdf.set_index("N")[["cpu_hash", "cpu_verify"]].rename(columns={"cpu_hash": "Hashing", "cpu_verify": "Verification"}), height=220)
-                else:
-                    st.info("CPU readings unavailable because psutil is not installed.")
-            with cc2:
-                if {"mem_hash_mb", "mem_verify_mb"}.issubset(bdf.columns):
-                   st.markdown("**Peak Python Memory by Algorithm (MB)**")
+      bdf = pd.DataFrame(bench_rows) if bench_rows else None
 
+if bdf is not None and not bdf.empty:
+    st.markdown("**Peak Python Memory by Algorithm (MB)**")
 
-            memory_columns = [
-                "sha_mem_hash_mb",
-                "sha_mem_verify_mb",
-                "k_mem_hash_mb",
-                "k_mem_verify_mb",
-                "b_mem_hash_mb",
-                "b_mem_verify_mb",
-            ]
+    memory_columns = [
+        "sha_mem_hash_mb",
+        "sha_mem_verify_mb",
+        "k_mem_hash_mb",
+        "k_mem_verify_mb",
+        "b_mem_hash_mb",
+        "b_mem_verify_mb",
+    ]
 
-            memory_labels = {
-                "sha_mem_hash_mb": "SHA-256 Hashing",
-                "sha_mem_verify_mb": "SHA-256 Verification",
-                "k_mem_hash_mb": "Keccak-256 Hashing",
-                "k_mem_verify_mb": "Keccak-256 Verification",
-                "b_mem_hash_mb": "BLAKE3 Hashing",
-                "b_mem_verify_mb": "BLAKE3 Verification",
-            }
+    memory_labels = {
+        "sha_mem_hash_mb": "SHA-256 Hashing",
+        "sha_mem_verify_mb": "SHA-256 Verification",
+        "k_mem_hash_mb": "Keccak-256 Hashing",
+        "k_mem_verify_mb": "Keccak-256 Verification",
+        "b_mem_hash_mb": "BLAKE3 Hashing",
+        "b_mem_verify_mb": "BLAKE3 Verification",
+    }
 
-            available_memory_columns = [
-                col for col in memory_columns if col in bdf.columns
-            ]
+    available_memory_columns = [
+        col for col in memory_columns if col in bdf.columns
+    ]
 
-            if available_memory_columns:
-                memory_chart = bdf.set_index("N")[available_memory_columns]
-                memory_chart = memory_chart.rename(columns=memory_labels)
+    if available_memory_columns:
+        memory_chart = bdf.set_index("N")[available_memory_columns]
+        memory_chart = memory_chart.rename(columns=memory_labels)
+        st.line_chart(memory_chart, height=300)
+    else:
+        st.warning("Memory benchmark columns are unavailable.")
 
-                st.markdown("**Peak Python Memory by Algorithm (MB)**")
-                st.line_chart(memory_chart, height=300)
-            else:
-                st.warning("Memory benchmark columns are unavailable.")
-
-            st.dataframe(bdf, use_container_width=True, hide_index=True)
-            st.caption(
-                "CPU is process-wide (includes Streamlit); memory is peak Python "
-                "allocation measured with tracemalloc. These are local application "
-                "measurements, not blockchain-node resource measurements."
-            )
-
+    st.dataframe(bdf, use_container_width=True, hide_index=True)
+else:
+    st.info("Pending Test — click Run CPU / Memory Benchmark to collect memory measurements.")
         # ---------- SRR subsection under section 5 ----------
         st.markdown("#### Storage Footprint Reduction Ratio (SRR)")
         st.caption("Compare the storage footprint of all three 256-bit hash algorithms. "
