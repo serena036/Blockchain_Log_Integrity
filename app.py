@@ -685,47 +685,115 @@ def peak_mem_mb(fn):
     _, peak = tracemalloc.get_traced_memory(); tracemalloc.stop()
     return peak / 1024 ** 2
 
+
 def run_scaling_benchmark(ing, contract, sealed, repeats=3, points=5):
-    recs_all, csv_cols = ing["records"], ing["csv_cols"]
+    recs_all = ing["records"]
+    csv_cols = ing["csv_cols"]
+    sql_cols = ing["sql_cols"]
+
     n = len(recs_all)
-    sizes = sorted({max(1, round(n * i / points)) for i in range(1, points + 1)})
-    batch_b, batch_k = sealed["blake3"]["batch_id"], sealed["keccak"]["batch_id"]
+    sizes = sorted({
+        max(1, round(n * i / points))
+        for i in range(1, points + 1)
+    })
+
+    batch_b = sealed["blake3"]["batch_id"]
+    batch_k = sealed["keccak"]["batch_id"]
+
     out = []
+
     for m in sizes:
         sub = recs_all[:m]
         raw = ing["df"].iloc[:m].to_csv(index=False).encode("utf-8")
 
-        def b_hash(): return build_merkle_tree([hash_record(r, csv_cols, blake3_256) for r in sub], blake3_256)[-1][0]
-        def k_hash(): return build_merkle_tree([hash_record(r, csv_cols, keccak256) for r in sub], keccak256)[-1][0]
-        def b_verify():
-            root = b_hash(); oc = contract.functions.getBatch(batch_b).call(); return root == bytes(oc[0])
+        # SHA-256 centralized baseline
+        def sha_hash():
+            conn, anchor, _, _ = setup_central_baseline(
+                sub, csv_cols, sql_cols
+            )
+            try:
+                return anchor["merkle_root"]
+            finally:
+                conn.close()
+
+        sha_conn, sha_anchor, _, _ = setup_central_baseline(
+            sub, csv_cols, sql_cols
+        )
+
+        def sha_verify():
+            return verify_central(
+                sha_conn, sha_anchor, csv_cols, sql_cols
+            )["tampered"]
+
+        # Keccak-256 Merkle Tree
+        def k_hash():
+            return build_merkle_tree(
+                [hash_record(r, csv_cols, keccak256) for r in sub],
+                keccak256
+            )[-1][0]
+
         def k_verify():
-            root = k_hash(); oc = contract.functions.getBatch(batch_k).call(); return root == bytes(oc[0])
+            root = k_hash()
+            oc = contract.functions.getBatch(batch_k).call()
+            return root == bytes(oc[0])
+
+        # BLAKE3 Merkle Tree
+        def b_hash():
+            return build_merkle_tree(
+                [hash_record(r, csv_cols, blake3_256) for r in sub],
+                blake3_256
+            )[-1][0]
+
+        def b_verify():
+            root = b_hash()
+            oc = contract.functions.getBatch(batch_b).call()
+            return root == bytes(oc[0])
 
         def avg_ms(fn):
-            ts = []
+            times = []
             for _ in range(repeats):
-                t = time.perf_counter(); fn(); ts.append((time.perf_counter() - t) * 1000)
-            return sum(ts) / len(ts)
+                t0 = time.perf_counter()
+                fn()
+                times.append((time.perf_counter() - t0) * 1000)
+            return sum(times) / len(times)
 
-        parts = []
-        for _ in range(repeats):
-            t0 = time.perf_counter(); root = b_hash()
-            t1 = time.perf_counter(); oc = contract.functions.getBatch(batch_b).call()
-            t2 = time.perf_counter(); _ = root == bytes(oc[0])
-            t3 = time.perf_counter()
-            parts.append(((t1 - t0) * 1000, (t2 - t1) * 1000, (t3 - t2) * 1000))
-        h, q, c = [sum(p[i] for p in parts) / len(parts) for i in range(3)]
+        try:
+            out.append({
+                "N": m,
+                "raw_bytes": len(raw),
 
-        out.append({
-            "N": m, "raw_bytes": len(raw),
-            "b_hash_ms": avg_ms(b_hash), "k_hash_ms": avg_ms(k_hash),
-            "file_b_ms": avg_ms(lambda: blake3_256(raw)),
-            "v_hash_ms": h, "v_query_ms": q, "v_cmp_ms": c, "b_verify_ms": h + q + c,
-            "k_verify_ms": avg_ms(k_verify),
-            "cpu_hash": cpu_percent_of(b_hash, repeats), "cpu_verify": cpu_percent_of(b_verify, repeats),
-            "mem_hash_mb": peak_mem_mb(b_hash), "mem_verify_mb": peak_mem_mb(b_verify),
-        })
+                # Hash generation time
+                "sha_hash_ms": avg_ms(sha_hash),
+                "k_hash_ms": avg_ms(k_hash),
+                "b_hash_ms": avg_ms(b_hash),
+
+                # Verification time
+                "sha_verify_ms": avg_ms(sha_verify),
+                "k_verify_ms": avg_ms(k_verify),
+                "b_verify_ms": avg_ms(b_verify),
+
+                # CPU usage
+                "sha_cpu_hash": cpu_percent_of(sha_hash, repeats),
+                "k_cpu_hash": cpu_percent_of(k_hash, repeats),
+                "b_cpu_hash": cpu_percent_of(b_hash, repeats),
+
+                "sha_cpu_verify": cpu_percent_of(sha_verify, repeats),
+                "k_cpu_verify": cpu_percent_of(k_verify, repeats),
+                "b_cpu_verify": cpu_percent_of(b_verify, repeats),
+
+                # Memory usage
+                "sha_mem_hash_mb": peak_mem_mb(sha_hash),
+                "k_mem_hash_mb": peak_mem_mb(k_hash),
+                "b_mem_hash_mb": peak_mem_mb(b_hash),
+
+                "sha_mem_verify_mb": peak_mem_mb(sha_verify),
+                "k_mem_verify_mb": peak_mem_mb(k_verify),
+                "b_mem_verify_mb": peak_mem_mb(b_verify),
+            })
+
+        finally:
+            sha_conn.close()
+
     return out
 
 # --- Security comparison helpers (Step 5, section 4.11) ---
@@ -2132,7 +2200,21 @@ elif selected_step == STEP_LABELS[4]:
                     st.info("CPU readings unavailable because psutil is not installed.")
             with cc2:
                 if {"mem_hash_mb", "mem_verify_mb"}.issubset(bdf.columns):
-                    st.markdown("**BLAKE3 Peak Python Memory (hashing vs verification, MB)**")
+                   st.markdown("**Peak Python Memory by Algorithm (MB)**")
+
+memory_columns = [
+    "sha_mem_hash_mb",
+    "sha_mem_verify_mb",
+    "k_mem_hash_mb",
+    "k_mem_verify_mb",
+    "b_mem_hash_mb",
+    "b_mem_verify_mb",
+]
+
+st.line_chart(
+    bdf.set_index("N")[memory_columns],
+    height=300
+)
                     st.line_chart(bdf.set_index("N")[["mem_hash_mb", "mem_verify_mb"]].rename(columns={"mem_hash_mb": "Hashing", "mem_verify_mb": "Verification"}), height=220)
             st.dataframe(bdf, use_container_width=True, hide_index=True)
             st.caption("CPU is process-wide (includes Streamlit); memory is peak Python allocation measured with tracemalloc. These are local application measurements, not blockchain-node resource measurements.")
