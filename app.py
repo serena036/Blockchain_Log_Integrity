@@ -2151,73 +2151,92 @@ elif selected_step == STEP_LABELS[4]:
         else:
             st.caption("Pending Test — perform a manual Step 3 attack or normal-control audit to record verification time for all three algorithms.")
 
-        # Resource measurements are deliberately user-triggered, never run on page load.
-        st.markdown("### 5. Resource Consumption and Storage Footprint Reduction Ratio (SRR)")
-        st.caption("CPU and memory measurements require a separate benchmark. Click the button to run it on progressively larger portions of the currently ingested dataset.")
+                # Resource measurements are deliberately user-triggered.
+        st.markdown("### 5. Memory Consumption and Storage Footprint Reduction Ratio (SRR)")
+        st.caption(
+            "Memory measurements require a separate benchmark. "
+            "Click the button to measure memory usage for all three algorithms."
+        )
+
         run_bench_col, bench_status_col = st.columns([1, 2])
+
         with run_bench_col:
             run_benchmark_clicked = st.button(
-                "▶️ Run CPU / Memory Benchmark",
+                "▶️ Run Memory Benchmark",
                 key="step5_run_resource_benchmark",
                 type="primary",
                 use_container_width=True,
             )
+
         with bench_status_col:
-            if psutil is None:
-                st.caption("psutil is not installed: CPU readings will be unavailable; memory readings can still be measured.")
-            elif bench_rows:
-                st.caption("Showing the latest benchmark for this anchored dataset.")
+            if bench_rows:
+                st.caption("Showing the latest memory benchmark for this dataset.")
             else:
-                st.caption("Pending Test — no resource benchmark has been run for this dataset.")
+                st.caption("Pending Test — no memory benchmark has been run for this dataset.")
 
         if run_benchmark_clicked:
             try:
-                with st.spinner("Running resource benchmark... This may take a little while."):
-                    measured_rows = run_scaling_benchmark(ing, contract, s, repeats=3, points=5)
-                st.session_state["t5_bench"] = {"sig": sig, "rows": measured_rows}
+                with st.spinner("Running memory benchmark..."):
+                    measured_rows = run_scaling_benchmark(
+                        ing, contract, s, repeats=3, points=5
+                    )
+
+                st.session_state["t5_bench"] = {
+                    "sig": sig,
+                    "rows": measured_rows
+                }
                 bench_rows = measured_rows
-                st.success("Resource benchmark completed. The displayed values are measured results.")
+                st.success("Memory benchmark completed.")
+
             except Exception as exc:
-                st.error(f"Resource benchmark failed: {exc}")
+                st.error(f"Memory benchmark failed: {exc}")
                 bench_rows = []
 
-                  bdf = pd.DataFrame(bench_rows) if bench_rows else None
+        bdf = pd.DataFrame(bench_rows) if bench_rows else None
 
-            if bdf is not None and not bdf.empty:
-                st.markdown("**Peak Python Memory by Algorithm (MB)**")
+        if bdf is not None and not bdf.empty:
+            st.markdown("**Peak Python Memory by Algorithm (MB)**")
 
-                memory_columns = [
-                    "sha_mem_hash_mb",
-                    "sha_mem_verify_mb",
-                    "k_mem_hash_mb",
-                    "k_mem_verify_mb",
-                    "b_mem_hash_mb",
-                    "b_mem_verify_mb",
-                ]
+            memory_columns = [
+                "sha_mem_hash_mb",
+                "sha_mem_verify_mb",
+                "k_mem_hash_mb",
+                "k_mem_verify_mb",
+                "b_mem_hash_mb",
+                "b_mem_verify_mb",
+            ]
 
-                memory_labels = {
-                    "sha_mem_hash_mb": "SHA-256 Hashing",
-                    "sha_mem_verify_mb": "SHA-256 Verification",
-                    "k_mem_hash_mb": "Keccak-256 Hashing",
-                    "k_mem_verify_mb": "Keccak-256 Verification",
-                    "b_mem_hash_mb": "BLAKE3 Hashing",
-                    "b_mem_verify_mb": "BLAKE3 Verification",
-                }
+            memory_labels = {
+                "sha_mem_hash_mb": "SHA-256 Hashing",
+                "sha_mem_verify_mb": "SHA-256 Verification",
+                "k_mem_hash_mb": "Keccak-256 Hashing",
+                "k_mem_verify_mb": "Keccak-256 Verification",
+                "b_mem_hash_mb": "BLAKE3 Hashing",
+                "b_mem_verify_mb": "BLAKE3 Verification",
+            }
 
-                available_memory_columns = [
-                    col for col in memory_columns if col in bdf.columns
-                ]
+            available_memory_columns = [
+                col for col in memory_columns if col in bdf.columns
+            ]
 
-                if available_memory_columns:
-                    memory_chart = bdf.set_index("N")[available_memory_columns]
-                    memory_chart = memory_chart.rename(columns=memory_labels)
-                    st.line_chart(memory_chart, height=300)
-                else:
-                    st.warning("Memory benchmark columns are unavailable.")
-
-                st.dataframe(bdf, use_container_width=True, hide_index=True)
+            if available_memory_columns:
+                memory_chart = bdf.set_index("N")[available_memory_columns]
+                memory_chart = memory_chart.rename(columns=memory_labels)
+                st.line_chart(memory_chart, height=300)
             else:
-                st.info("Pending Test — click Run Memory Benchmark to collect memory measurements.")
+                st.warning("Memory benchmark columns are unavailable.")
+
+            st.dataframe(
+                bdf,
+                use_container_width=True,
+                hide_index=True
+            )
+
+        else:
+            st.info(
+                "Pending Test — click Run Memory Benchmark "
+                "to collect memory measurements."
+            )
         # ---------- SRR subsection under section 5 ----------
         st.markdown("#### Storage Footprint Reduction Ratio (SRR)")
         st.caption("Compare the storage footprint of all three 256-bit hash algorithms. "
